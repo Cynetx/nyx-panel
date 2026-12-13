@@ -5,8 +5,18 @@ node_modules/
 # Local databases & logs
 *.log
 *.sqlite
-backend/prisma/dev.db
-backend/prisma/dev.db-journal
+backend/prisma/*.db
+backend/prisma/*.db-*
+backend/prisma/*.db.rollback
+backend/backups/
+
+# Generated Xray configuration and TLS material
+backend/bin/config.json
+backend/bin/config.test.json
+backend/bin/config.backup.json
+backend/bin/certs/
+backend/bin/nyx_tls.crt
+backend/bin/nyx_tls.key
 
 # Environment variables
 .env

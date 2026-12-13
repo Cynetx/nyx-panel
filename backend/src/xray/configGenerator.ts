@@ -1,3 +1,5 @@
+import { execFileSync } from 'child_process';
+import { createPrivateKey } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -125,41 +127,34 @@ export function ensureTlsCertificate(domain: string = 'localhost'): { certPath: 
     return { certPath, keyPath };
   }
 
-  // 1. Try generating with OpenSSL
   try {
-    const { execSync } = require('child_process');
-    execSync(`openssl req -x509 -newkey rsa:2048 -nodes -keyout "${keyPath}" -out "${certPath}" -days 3650 -subj "/CN=${domain}"`, { stdio: 'ignore' });
-    if (fs.existsSync(certPath) && fs.existsSync(keyPath)) {
-      return { certPath, keyPath };
-    }
-  } catch (e) {}
+    execFileSync('openssl', [
+      'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+      '-keyout', keyPath, '-out', certPath, '-days', '3650', '-subj', `/CN=${domain}`
+    ], { stdio: 'ignore' });
+    return { certPath, keyPath };
+  } catch {
+    // The bundled Xray executable can generate a per-installation certificate without OpenSSL.
+  }
 
-  // 2. Embedded fallback self-signed TLS cert & key
-  const fallbackCert = `-----BEGIN CERTIFICATE-----
-MIIDRjCCAi6gAwIBAgIUWjYv1B3EwG8hF9qKmK5v7v2X8mQwDQYJKoZIhvcNAQEL
-BQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDgwMTAwMDAwMFoXDTM2MDgw
-MTAwMDAwMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF
-AAOCAQ8AMIIBCgKCAQEAyYt7oH7kS8Z3YnS5g5K2oM2L9PqR7T4V1N8Y6B3E9w1a
-7F3G4H5J6K7L8M9N0P1Q2R3S4T5U6V7W8X9Y0Z1A2B3C4D5E6F7G8H9I0J1K2L3M
-4N5O6P7Q8R9S0T1U2V3W4X5Y6Z7A8B9C0D1E2F3G4H5I6J7K8L9M0N1O2P3Q4R5S
-6T7U8V9W0X1Y2Z3A4B5C6D7E8F9G0H1I2J3K4L5M6N7O8P9Q0R1S2T3U4V5W6X7Y
-8Z9A0B1C2D3E4F5G6H7I8J9K0L1M2N3O4P5Q6R7S8T9U0V1W2X3Y4Z5A6B7C8D9E
-0F1G2H3I4J5K6L7M8N9O0P1Q2R3S4T5U6V7W8X9Y0Z1A2B3C4D5E6F7G8H9I0J1K
-2L3M4N5O6P7Q8R9S0T1U2V3W4X5Y6Z7A8B9C0D1E2F3G4H5I6J7K8L9M0N1O2P3Q
-AgMBAAEwDQYJKoZIhvcNAQELBQADggEBAKa9b7C8D9E0F1G2H3I4J5K6L7M8N9O0
-P1Q2R3S4T5U6V7W8X9Y0Z1A2B3C4D5E6F7G8H9I0J1K2L3M4N5O6P7Q8R9S0T1U2
-V3W4X5Y6Z7A8B9C0D1E2F3G4H5I6J7K8L9M0N1O2P3Q4R5S6T7U8V9W0X1Y2Z3A4
-B5C6D7E8F9G0H1I2J3K4L5M6N7O8P9Q0R1S2T3U4V5W6X7Y8Z9A0B1C2D3E4F5G6
-H7I8J9K0L1M2N3O4P5Q6R7S8T9U0V1W2X3Y4Z5A6B7C8D9E0F1G2H3I4J5K6L7M8
------END CERTIFICATE-----`;
-
-  const fallbackKey = `[private key removed]`;
-
+  const xrayPath = path.join(binDir, process.platform === 'win32' ? 'xray.exe' : 'xray');
+  const output = execFileSync(xrayPath, [
+    'tls', 'cert', '-json', '-domain', domain, '-name', domain, '-expire', '87600h'
+  ], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+  const { certificate, key } = JSON.parse(output);
+  let privateKey;
   try {
-    fs.writeFileSync(certPath, fallbackCert.trim());
-    fs.writeFileSync(keyPath, fallbackKey.trim());
-  } catch (e) {}
-
+    privateKey = createPrivateKey(key.join('\n'));
+  } catch {
+    // Older Xray releases can label a PKCS#8 key as an RSA private key.
+    privateKey = createPrivateKey({
+      key: Buffer.from(key.slice(1, -1).join(''), 'base64'),
+      format: 'der',
+      type: 'pkcs8'
+    });
+  }
+  fs.writeFileSync(keyPath, privateKey.export({ format: 'pem', type: 'pkcs8' }), { mode: 0o600 });
+  fs.writeFileSync(certPath, certificate.join('\n'));
   return { certPath, keyPath };
 }
 
