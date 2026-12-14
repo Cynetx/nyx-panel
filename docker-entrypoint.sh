@@ -7,7 +7,7 @@ echo "===================================================="
 
 # Auto-migrate database schema on startup
 cd /app/backend
-npx prisma db push --skip-generate || true
+npx --no-install prisma db push --skip-generate
 
 # Start Node.js API + Xray manager + Web UI
 exec node dist/index.js

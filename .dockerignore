@@ -7,3 +7,9 @@ bin/*.exe
 bin/xray.exe
 *.log
 *.ps1
+**/.env*
+**/*.db*
+**/backups
+**/bin
+**/*.pem
+**/*.key

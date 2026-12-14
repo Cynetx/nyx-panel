@@ -29,11 +29,8 @@
               <span class="text-xs text-gray-400 font-mono">{{ node.ip }}</span>
             </div>
           </div>
-          <span :class="[
-            'px-2.5 py-1 text-xs rounded-full font-semibold',
-            node.status === 'ONLINE' ? 'bg-cyberGreen/20 text-cyberGreen' : 'bg-red-500/20 text-red-400'
-          ]">
-            {{ node.status === 'ONLINE' ? t('statusOnline') : t('statusOffline') }}
+          <span class="px-2.5 py-1 text-xs rounded-full font-semibold bg-white/5 text-gray-400">
+            {{ currentLang === 'fa' ? 'ثبت‌شده' : 'Registered' }}
           </span>
         </div>
 
@@ -103,7 +100,7 @@
 import { ref, onMounted } from 'vue';
 import axios from 'axios';
 import { Server } from 'lucide-vue-next';
-import { t } from '../i18n';
+import { t, currentLang } from '../i18n';
 
 const props = defineProps<{ toast?: Function }>();
 

@@ -107,7 +107,7 @@ class AutoFailoverManager {
         }
       }
 
-      const inbounds = await prisma.inbound.findMany({ where: { enabled: true } });
+      const inbounds = await prisma.inbound.findMany({ where: { enabled: true, security: 'reality' } });
 
       for (const inbound of inbounds) {
         const currentSni = inbound.sni || 'yahoo.com';
@@ -205,7 +205,7 @@ class AutoFailoverManager {
     }
 
     return {
-      checkedCount: (await prisma.inbound.count({ where: { enabled: true } })),
+      checkedCount: (await prisma.inbound.count({ where: { enabled: true, security: 'reality' } })),
       switchedCount,
       events
     };

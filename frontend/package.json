@@ -10,16 +10,18 @@
   },
   "dependencies": {
     "@fontsource/vazirmatn": "^5.3.0",
-    "@vitejs/plugin-vue": "^5.0.4",
-    "autoprefixer": "^10.4.19",
     "axios": "^1.7.2",
     "lucide-vue-next": "^0.378.0",
-    "postcss": "^8.4.38",
     "qrcode.vue": "^3.4.1",
+    "vue": "^3.4.27"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^6.1.1",
+    "autoprefixer": "^10.4.19",
+    "postcss": "^8.4.38",
     "tailwindcss": "^3.4.3",
     "typescript": "^5.4.5",
-    "vite": "^5.2.11",
-    "vue": "^3.4.27",
-    "vue-tsc": "^2.0.19"
+    "vite": "^7.3.8",
+    "vue-tsc": "^3.4.1"
   }
 }

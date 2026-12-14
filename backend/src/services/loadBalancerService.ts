@@ -84,29 +84,34 @@ class LoadBalancerService {
 
   /** Run a full health check on all enabled inbounds (verifying process port & TLS) */
   async refreshHealth(prisma: PrismaClient): Promise<void> {
-    let inbounds: { id: string; remark: string; port: number; sni?: string | null }[] = [];
+    let inbounds: { id: string; remark: string; port: number; sni?: string | null; security: string }[] = [];
     try {
       inbounds = await prisma.inbound.findMany({
         where: { enabled: true },
-        select: { id: true, remark: true, port: true, sni: true }
+        select: { id: true, remark: true, port: true, sni: true, security: true }
       });
     } catch {
       return; // DB not ready yet, skip silently
     }
 
-    if (inbounds.length === 0) return;
+    const activeIds = new Set(inbounds.map(i => i.id));
+    for (const id of this.healthMap.keys()) if (!activeIds.has(id)) this.healthMap.delete(id);
+    if (!inbounds.length) return;
 
     const results = await Promise.allSettled(
       inbounds.map(async ib => {
         const sni = ib.sni || 'ebanking.banksepah.ir';
         // 1. First test if Xray process is actually listening on the local port
+        const started = Date.now();
         const isPortListening = await testLocalInboundPort(ib.port, 1200);
         
         let result: { healthy: boolean; latencyMs: number; error?: string };
         if (!isPortListening) {
-          result = { healthy: false, latencyMs: 9999, error: 'Xray Inbound Port Not Listening' };
-        } else {
+          result = { healthy: false, latencyMs: Date.now() - started, error: 'Xray Inbound Port Not Listening' };
+        } else if (ib.security === 'reality') {
           result = await testInboundTls(sni, 3000);
+        } else {
+          result = { healthy: true, latencyMs: Date.now() - started };
         }
 
         const prev = this.healthMap.get(ib.id);

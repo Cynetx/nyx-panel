@@ -4,15 +4,14 @@
  * Developed by Cynet Security Team (cynetx)
  */
 import express from 'express';
-import cors from 'cors';
 import dotenv from 'dotenv';
 import path from 'path';
 import fs from 'fs';
 import crypto from 'crypto';
 import { PrismaClient } from '@prisma/client';
 import { ensureXrayBinary } from './xray/downloader';
-import { generateXrayJsonConfig, saveXrayConfig, generateX25519Keypair, validateInboundCompatibility } from './xray/configGenerator';
-import { SubscriptionService } from './services/subscriptionService';
+import { generateXrayJsonConfig, generateX25519Keypair, validateInboundCompatibility } from './xray/configGenerator';
+import { hasRemainingAccess, subscriptionInbounds, supportsNative, SubscriptionService } from './services/subscriptionService';
 import { TunnelManager } from './services/tunnelManager';
 import { XrayStatsService } from './services/xrayStatsService';
 import { initTelegramBot, stopTelegramBot } from './services/telegramBot';
@@ -23,7 +22,8 @@ import { multiPathEngine } from './services/multiPathService';
 import { panicModeManager } from './services/panicModeService';
 import { loadBalancer } from './services/loadBalancerService';
 import { SslService } from './services/sslService';
-import { execFile, ChildProcess } from 'child_process';
+import { execFile, spawn, ChildProcess } from 'child_process';
+import { promisify } from 'util';
 import http from 'http';
 import net from 'net';
 import tls from 'tls';
@@ -31,6 +31,7 @@ import os from 'os';
 import axios from 'axios';
 
 dotenv.config();
+const runFile = promisify(execFile);
 
 // Ensure DATABASE_URL is set (supports persistent volumes like /data on Railway/Render)
 if (process.env.DATA_DIR) {
@@ -40,6 +41,8 @@ if (process.env.DATA_DIR) {
 }
 
 const app = express();
+app.set('case sensitive routing', true);
+app.disable('x-powered-by');
 const server = http.createServer(app);
 const prisma = new PrismaClient();
 const PORT = process.env.PORT || 3000;
@@ -52,7 +55,7 @@ export const isPaaS = Boolean(
   process.env.RAILWAY_PUBLIC_DOMAIN ||
   process.env.RENDER ||
   process.env.FLY_APP_NAME ||
-  process.env.PAAS_MODE
+  process.env.PAAS_MODE === 'true'
 );
 
 let cachedPublicIp = '';
@@ -159,7 +162,7 @@ export const getPublicHost = getConfigHost;
  * In Iran Relay / Multi-Node scenarios, this allows the subscription endpoint to be completely decoupled
  * from the VPN config address (e.g. Master IP:3080 or a dedicated Iran sub tunnel port 8080 or a custom sub domain).
  */
-function getSubscriptionBaseUrl(req: express.Request): string {
+function getSubscriptionBaseUrl(req?: express.Request): string {
   // 1. Explicit Full Subscription URL Override (e.g. https://sub.mydomain.com or http://62.60.132.228:8080)
   if (cachedSubscriptionUrl) {
     return cachedSubscriptionUrl.replace(/\/+$/, '');
@@ -167,7 +170,7 @@ function getSubscriptionBaseUrl(req: express.Request): string {
 
   // 2. Explicit Subscription Host + Port + Protocol
   if (cachedSubscriptionHost) {
-    const proto = cachedSubscriptionProto || (req.secure || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http');
+    const proto = cachedSubscriptionProto || (req?.secure || req?.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http');
     const portPart = cachedSubscriptionPort ? `:${cachedSubscriptionPort}` : '';
     return `${proto}://${cachedSubscriptionHost}${portPart}`;
   }
@@ -179,7 +182,7 @@ function getSubscriptionBaseUrl(req: express.Request): string {
   }
 
   // 4. Custom Domain setting (if set and no specific sub host override)
-  const isHttps = req.secure || req.headers['x-forwarded-proto'] === 'https';
+  const isHttps = req?.secure || req?.headers['x-forwarded-proto'] === 'https';
   const defaultProto = isHttps ? 'https' : 'http';
 
   if (cachedCustomDomain) {
@@ -188,12 +191,12 @@ function getSubscriptionBaseUrl(req: express.Request): string {
   }
 
   // 5. Default: Master Panel Host & Port (Where the panel server actually listens and responds)
-  const fwdHost = (req.headers['x-forwarded-host'] as string) || '';
+  const fwdHost = (req?.headers['x-forwarded-host'] as string) || '';
   if (fwdHost && !fwdHost.includes('localhost') && !fwdHost.startsWith('127.0.0.1')) {
     return `${defaultProto}://${fwdHost}`;
   }
 
-  const reqHost = req.headers.host || '';
+  const reqHost = req?.headers.host || '';
   if (reqHost && !reqHost.includes('localhost') && !reqHost.startsWith('127.0.0.1')) {
     return `${defaultProto}://${reqHost}`;
   }
@@ -204,15 +207,27 @@ function getSubscriptionBaseUrl(req: express.Request): string {
 }
 
 const ADMIN_USER = process.env.ADMIN_USER || 'admin';
-const ADMIN_PASS = process.env.ADMIN_PASS || 'nyx2026!';
-const activeTokens = new Set<string>();
+const ADMIN_PASS = process.env.ADMIN_PASS;
+if (!ADMIN_PASS || ADMIN_PASS === 'nyx2026!') throw new Error('Set a unique ADMIN_PASS before starting Nyx.');
+const activeTokens = new Map<string, number>();
+const loginAttempts = new Map<string, { failures: number; until: number }>();
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, expiry] of activeTokens) if (expiry <= now) activeTokens.delete(key);
+  for (const [key, entry] of loginAttempts) if (entry.until <= now) loginAttempts.delete(key);
+}, 60000).unref();
 
 let xrayBinaryPath: string = '';
 let xrayProcess: ChildProcess | null = null;
 let isXrayRunning: boolean = false;
+let bridgeEnabled = false;
 let xrayLastError: string = '';
 
-app.use(cors());
+app.use(['/api', '/sub', '/subinfo'], (_req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 app.use(express.json());
 
 // Fix BigInt JSON serialization in Express (prevents "Do not know how to serialize a BigInt")
@@ -242,19 +257,18 @@ const requireAuth = (req: express.Request, res: express.Response, next: express.
     req.path === '/health' ||
     req.path === '/api/health' ||
     req.path === '/api/multipath/health' ||
-    req.path === '/api/multipath/status' ||
+    req.path === '/api/v1/client/subscribe' ||
     req.path.startsWith('/api/sub/') ||
     req.path.startsWith('/api/subinfo/') ||
-    req.path === '/api/auth/login' ||
-    req.path === '/api/sni/test'
+    req.path === '/api/auth/login'
   ) {
     return next();
   }
 
   const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.split(' ')[1];
+  const token = authHeader?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
 
-  if (!token || !activeTokens.has(token)) {
+  if (!token || (activeTokens.get(token) || 0) <= Date.now()) {
     return res.status(401).json({ error: 'Unauthorized: Please log in first.' });
   }
 
@@ -265,14 +279,25 @@ app.use(requireAuth);
 
 // --- AUTH ENDPOINTS ---
 app.post('/api/auth/login', (req, res) => {
-  const { username, password } = req.body;
+  const ip = req.socket.remoteAddress || 'unknown';
+  const now = Date.now();
+  const previous = loginAttempts.get(ip);
+  const attempt = previous && previous.until > now ? previous : { failures: 0, until: now + 300000 };
+  if (attempt.failures >= 10) {
+    res.setHeader('Retry-After', String(Math.ceil((attempt.until - now) / 1000)));
+    return res.sendStatus(429);
+  }
+  const { username, password } = req.body || {};
 
   if (username === ADMIN_USER && password === ADMIN_PASS) {
     const token = crypto.randomBytes(32).toString('hex');
-    activeTokens.add(token);
+    loginAttempts.delete(ip);
+    activeTokens.set(token, now + 12 * 3600000);
     return res.json({ success: true, token, username });
   }
 
+  attempt.failures++;
+  loginAttempts.set(ip, attempt);
   return res.status(401).json({ error: 'Invalid username or password.' });
 });
 
@@ -282,15 +307,15 @@ app.get('/api/auth/me', (req, res) => {
 
 app.post('/api/auth/logout', (req, res) => {
   const authHeader = req.headers.authorization;
-  const token = authHeader && authHeader.split(' ')[1];
+  const token = authHeader?.match(/^Bearer ([a-f0-9]{64})$/i)?.[1];
   if (token) activeTokens.delete(token);
   res.json({ success: true });
 });
 
 // --- HEALTH ENDPOINTS (FOR RAILWAY / PAAS MONITORING) ---
 app.get(['/health', '/api/health', '/api/multipath/health'], (req, res) => {
-  res.status(200).json({
-    status: 'ok',
+  res.status(isXrayRunning ? 200 : 503).json({
+    status: isXrayRunning ? 'ok' : 'unavailable',
     service: 'Nyx Panel',
     uptimeSec: Math.floor(process.uptime()),
     isXrayRunning,
@@ -301,6 +326,22 @@ app.get(['/health', '/api/health', '/api/multipath/health'], (req, res) => {
 
 // --- API ENDPOINTS ---
 
+function readCpuTime() {
+  return os.cpus().reduce((sum, { times }) => ({
+    idle: sum.idle + times.idle,
+    total: sum.total + times.user + times.nice + times.sys + times.idle + times.irq
+  }), { idle: 0, total: 0 });
+}
+let lastCpuTime = readCpuTime();
+let cpuPercent: number | null = null;
+setInterval(() => {
+  const time = readCpuTime();
+  const elapsed = time.total - lastCpuTime.total;
+  const idle = time.idle - lastCpuTime.idle;
+  cpuPercent = elapsed > 0 && idle >= 0 && idle <= elapsed ? Math.round(100 * (elapsed - idle) / elapsed) : null;
+  lastCpuTime = time;
+}, 2000).unref();
+
 // 1. Dashboard Overview Stats
 app.get('/api/stats/dashboard', async (req, res) => {
   try {
@@ -309,19 +350,13 @@ app.get('/api/stats/dashboard', async (req, res) => {
     const expiredUsers = await prisma.user.count({ where: { status: 'EXPIRED' } });
     const nodes = await prisma.node.findMany();
     const inbounds = await prisma.inbound.findMany();
-    const users = await prisma.user.findMany();
-
-    let totalBytes = BigInt(0);
-    users.forEach(u => { totalBytes += u.usedDataBytes; });
+    const totalBytes = inbounds.reduce((sum, inbound) => sum + inbound.usedDataBytes, 0n);
 
     const hostIp = getPublicHost(req);
 
     const totalMemGb = (os.totalmem() / (1024 * 1024 * 1024)).toFixed(1);
     const usedMemGb = ((os.totalmem() - os.freemem()) / (1024 * 1024 * 1024)).toFixed(1);
     const ramPercent = Math.round(((os.totalmem() - os.freemem()) / os.totalmem()) * 100);
-    // Correct CPU load: normalise load-average[1min] by CPU core count → 0-100%
-    const numCpus = os.cpus().length || 1;
-    const cpuLoad = Math.min(Math.round((os.loadavg()[0] / numCpus) * 100), 100);
     const uptimeSec = os.uptime();
     const uptimeDays = Math.floor(uptimeSec / (3600 * 24));
     const uptimeHours = Math.floor((uptimeSec % (3600 * 24)) / 3600);
@@ -336,12 +371,12 @@ app.get('/api/stats/dashboard', async (req, res) => {
       totalTransferredGb: (Number(totalBytes) / (1024 * 1024 * 1024)).toFixed(2),
       serverIp: hostIp,
       systemHealth: {
-        cpuPercent: cpuLoad,
+        cpuPercent,
         ramUsageGb: `${usedMemGb} / ${totalMemGb} GB`,
         ramPercent,
         uptimeText,
-        xrayStatus: isXrayRunning ? 'Active & Online (ONLINE 🟢)' : `Inactive / Error (OFFLINE 🔴 ${xrayLastError ? '- ' + xrayLastError : ''})`,
-        bypassEfficiency: isXrayRunning ? 'Active ✅' : 'Inactive 🔴'
+        xrayStatus: isXrayRunning ? 'Running' : 'Stopped',
+        xrayError: isXrayRunning ? undefined : xrayLastError || undefined
       }
     });
   } catch (error) {
@@ -357,7 +392,9 @@ app.get('/api/users', async (req, res) => {
     });
     const formatted = users.map(u => ({
       ...u,
-      usedDataBytes: u.usedDataBytes.toString()
+      usedDataBytes: u.usedDataBytes.toString(),
+      subUrl: `${getSubscriptionBaseUrl(req)}/api/sub/${u.uuid}`,
+      userInfoUrl: `${getSubscriptionBaseUrl(req)}/subinfo/${u.uuid}`
     }));
     res.json(formatted);
   } catch (error) {
@@ -365,11 +402,26 @@ app.get('/api/users', async (req, res) => {
   }
 });
 
-app.post('/api/users', async (req, res) => {
+function validateLimits(req: express.Request, res: express.Response, next: express.NextFunction) {
+  const { dataLimitGb, expireDays, maxDevices, port, status } = req.body || {};
+  const invalidNumber = (value: unknown, max: number, min = 0, integer = false) =>
+    value != null && ((typeof value !== 'string' && typeof value !== 'number') ||
+      !Number.isFinite(Number(value)) || Number(value) < min || Number(value) > max ||
+      (integer && !Number.isInteger(Number(value))));
+  if (invalidNumber(dataLimitGb, Number.MAX_SAFE_INTEGER / 2 ** 30) ||
+      invalidNumber(expireDays, 365000, 0, true) || invalidNumber(maxDevices, 2147483647, 0, true) ||
+      invalidNumber(port, 65535, 1, true) || Number(port) === Number(PORT) || Number(port) === 10085 ||
+      (status !== undefined && !['ACTIVE', 'EXPIRED', 'DISABLED'].includes(status))) {
+    return res.status(400).json({ error: 'Invalid quota, expiry, device limit, port or status.' });
+  }
+  next();
+}
+
+app.post('/api/users', validateLimits, async (req, res) => {
   try {
     const { username, dataLimitGb, expireDays, maxDevices, inboundIds } = req.body;
 
-    if (!username || username.trim() === '') {
+    if (typeof username !== 'string' || !username.trim() || username.trim().startsWith('~') || username.includes('>>>')) {
       return res.status(400).json({ error: 'Username is required.' });
     }
 
@@ -387,7 +439,7 @@ app.post('/api/users', async (req, res) => {
     const newUser = await prisma.user.create({
       data: {
         username: username.trim(),
-        dataLimitGb: parseFloat(dataLimitGb || 0),
+        dataLimitGb: Number(dataLimitGb || 0),
         expireDate,
         maxDevices: parseInt(maxDevices || 2),
         inboundIds: inboundIds ? (Array.isArray(inboundIds) ? inboundIds.join(',') : String(inboundIds)) : null,
@@ -400,6 +452,7 @@ app.post('/api/users', async (req, res) => {
     } catch (reloadErr: any) {
       // Rollback: remove the just-created user so the DB stays clean
       await prisma.user.delete({ where: { id: newUser.id } }).catch(() => {});
+      await reloadXrayService().catch(() => {});
       return res.status(500).json({ error: `کاربر ساخته شد اما پیکربندی Xray ناموفق بود و لغو شد: ${reloadErr.message}` });
     }
 
@@ -412,12 +465,12 @@ app.post('/api/users', async (req, res) => {
   }
 });
 
-app.patch('/api/users/:id', async (req, res) => {
+app.patch('/api/users/:id', validateLimits, async (req, res) => {
   try {
     const { status, dataLimitGb, expireDays, inboundIds, maxDevices } = req.body;
     const updateData: any = {};
     if (status) updateData.status = status;
-    if (dataLimitGb !== undefined) updateData.dataLimitGb = parseFloat(dataLimitGb);
+    if (dataLimitGb !== undefined) updateData.dataLimitGb = Number(dataLimitGb);
     if (maxDevices !== undefined) updateData.maxDevices = parseInt(maxDevices, 10);
     if (inboundIds !== undefined) {
       updateData.inboundIds = inboundIds ? (Array.isArray(inboundIds) ? inboundIds.join(',') : String(inboundIds)) : null;
@@ -432,7 +485,7 @@ app.patch('/api/users/:id', async (req, res) => {
       }
     }
     const updated = await prisma.user.update({ where: { id: req.params.id }, data: updateData });
-    await reloadXrayService();
+    await reconcileAccess();
     res.json({ ...updated, usedDataBytes: updated.usedDataBytes.toString() });
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'Failed to update user' });
@@ -442,7 +495,7 @@ app.patch('/api/users/:id', async (req, res) => {
 app.delete('/api/users/:id', async (req, res) => {
   try {
     await prisma.user.delete({ where: { id: req.params.id } });
-    await reloadXrayService();
+    await reconcileAccess();
     res.json({ success: true, message: 'User deleted successfully' });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete user' });
@@ -458,15 +511,15 @@ app.get('/api/users/:id/configs', async (req, res) => {
     const inbounds = await prisma.inbound.findMany({ where: { enabled: true } });
     const configHost = getConfigHost(req);
     const subBase = getSubscriptionBaseUrl(req);
-    const isp = (req.query.isp as string) || 'DEFAULT';
+    const isp = typeof req.query.isp === 'string' ? req.query.isp.slice(0, 64) : 'DEFAULT';
 
-    const vlessLinks = inbounds.map(inbound =>
+    const vlessLinks = subscriptionInbounds(user, inbounds).map(inbound =>
       SubscriptionService.generateVlessLink(user as any, inbound as any, configHost, isp)
     );
     const base64Sub = SubscriptionService.generateBase64Sub(user as any, inbounds as any[], configHost, isp);
     const singboxJson = SubscriptionService.generateSingBoxJson(user as any, inbounds as any[], configHost, isp);
     const clashYaml = SubscriptionService.generateClashYaml(user as any, inbounds as any[], configHost, isp);
-    const subUrl = `${subBase}/api/sub/${user.uuid}?isp=${isp}`;
+    const subUrl = `${subBase}/api/sub/${user.uuid}?isp=${encodeURIComponent(isp)}`;
 
     res.json({ username: user.username, uuid: user.uuid, subUrl, base64Sub, vlessLinks, singboxJson, clashYaml, serverIp: configHost });
   } catch (error: any) {
@@ -478,7 +531,7 @@ app.get('/api/users/:id/configs', async (req, res) => {
 app.get('/api/inbounds/keygen', (req, res) => {
   try {
     const keys = generateX25519Keypair(xrayBinaryPath);
-    const shortId = Math.random().toString(16).substring(2, 10);
+    const shortId = crypto.randomBytes(8).toString('hex');
     res.json({ ...keys, shortId });
   } catch (error) {
     res.status(500).json({ error: 'Failed to generate keypair' });
@@ -494,21 +547,30 @@ app.get('/api/inbounds', async (req, res) => {
   }
 });
 
-app.post('/api/inbounds', async (req, res) => {
+app.post('/api/inbounds', validateLimits, async (req, res) => {
   try {
     const { remark, protocol, port, network, security, sni, privateKey, publicKey, shortId, enableFragment, fragmentLength, fragmentInterval, customDomain, dataLimitGb, expireDays, maxDevices, ssPassword, ssCipher, fingerprint, certPath, keyPath } = req.body;
-    const parsedPort = parseInt(port);
+    const parsedPort = Number(port);
 
-    if (isNaN(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
       return res.status(400).json({ error: 'Invalid port number (Must be between 1 and 65535).' });
     }
 
+    if (await prisma.inbound.findFirst({ where: { port: parsedPort } })) return res.status(409).json({ error: 'Port already assigned.' });
     const validation = validateInboundCompatibility({ protocol, network, security });
     if (!validation.valid) {
       return res.status(400).json({ error: validation.error });
     }
 
-    const generatedKeys = generateX25519Keypair(xrayBinaryPath);
+    if (Boolean(privateKey) !== Boolean(publicKey)) return res.status(400).json({ error: 'Provide both REALITY keys or generate a new pair.' });
+    if (privateKey && publicKey) {
+      try {
+        const der = Buffer.concat([Buffer.from('302e020100300506032b656e04220420', 'hex'), Buffer.from(privateKey, 'base64url')]);
+        const key = crypto.createPrivateKey({ key: der, type: 'pkcs8', format: 'der' });
+        if (crypto.createPublicKey(key).export({ format: 'jwk' }).x !== publicKey) throw new Error();
+      } catch { return res.status(400).json({ error: 'Invalid or mismatched REALITY key pair.' }); }
+    }
+    const generatedKeys = privateKey ? { privateKey, publicKey } : generateX25519Keypair();
     let expireDate: Date | null = null;
     if (expireDays && Number(expireDays) > 0) {
       expireDate = new Date();
@@ -525,12 +587,12 @@ app.post('/api/inbounds', async (req, res) => {
         sni: sni || 'yahoo.com',
         privateKey: privateKey || generatedKeys.privateKey,
         publicKey: publicKey || generatedKeys.publicKey,
-        shortId: shortId || '6ba7b810',
+        shortId: shortId || crypto.randomBytes(8).toString('hex'),
         enableFragment: enableFragment !== undefined ? Boolean(enableFragment) : true,
         fragmentLength: fragmentLength || '100-200',
         fragmentInterval: fragmentInterval || '10-20',
         customDomain: customDomain?.trim() || null,
-        dataLimitGb: dataLimitGb ? parseFloat(dataLimitGb) : 0,
+        dataLimitGb: dataLimitGb ? Number(dataLimitGb) : 0,
         expireDate,
         maxDevices: maxDevices ? parseInt(maxDevices, 10) : 2,
         ssPassword: ssPassword?.trim() || null,
@@ -546,6 +608,7 @@ app.post('/api/inbounds', async (req, res) => {
     } catch (reloadErr: any) {
       // Rollback: remove the just-created inbound so the DB stays clean
       await prisma.inbound.delete({ where: { id: newInbound.id } }).catch(() => {});
+      await reloadXrayService().catch(() => {});
       return res.status(500).json({ error: `اینباند ساخته شد اما پیکربندی Xray ناموفق بود و لغو شد: ${reloadErr.message}` });
     }
 
@@ -555,12 +618,15 @@ app.post('/api/inbounds', async (req, res) => {
   }
 });
 
-app.patch('/api/inbounds/:id', async (req, res) => {
+app.patch('/api/inbounds/:id', validateLimits, async (req, res) => {
   try {
     const { remark, enabled, sni, enableFragment, fragmentLength, fragmentInterval, customDomain, network, protocol, security, port, dataLimitGb, expireDays, maxDevices, ssPassword, ssCipher, fingerprint, certPath, keyPath } = req.body;
     
     // Check compatibility if protocol, network or security are being updated
     const currentInbound = await prisma.inbound.findUnique({ where: { id: req.params.id } });
+    if (!currentInbound) return res.sendStatus(404);
+    if (port !== undefined && await prisma.inbound.findFirst({ where: { port: Number(port), id: { not: currentInbound.id } } }))
+      return res.status(409).json({ error: 'Port already assigned.' });
     if (currentInbound) {
       const checkProto = protocol || currentInbound.protocol;
       const checkNet = network || currentInbound.network;
@@ -583,7 +649,7 @@ app.patch('/api/inbounds/:id', async (req, res) => {
     if (protocol !== undefined) allowedData.protocol = protocol;
     if (security !== undefined) allowedData.security = security;
     if (port !== undefined) allowedData.port = parseInt(port);
-    if (dataLimitGb !== undefined) allowedData.dataLimitGb = parseFloat(dataLimitGb);
+    if (dataLimitGb !== undefined) allowedData.dataLimitGb = Number(dataLimitGb);
     if (maxDevices !== undefined) allowedData.maxDevices = parseInt(maxDevices, 10);
     if (ssPassword !== undefined) allowedData.ssPassword = ssPassword ? ssPassword.trim() : null;
     if (ssCipher !== undefined) allowedData.ssCipher = ssCipher ? ssCipher.trim() : 'chacha20-ietf-poly1305';
@@ -601,7 +667,14 @@ app.patch('/api/inbounds/:id', async (req, res) => {
     }
 
     const updated = await prisma.inbound.update({ where: { id: req.params.id }, data: allowedData });
-    await reloadXrayService();
+    try {
+      await reconcileAccess();
+    } catch (err) {
+      const previous = Object.fromEntries(Object.keys(allowedData).map(k => [k, currentInbound[k as keyof typeof currentInbound]]));
+      await prisma.inbound.updateMany({ where: { id: updated.id, updatedAt: updated.updatedAt }, data: previous });
+      await reloadXrayService().catch(() => {});
+      throw err;
+    }
     res.json(updated);
   } catch (error: any) {
     res.status(500).json({ error: error.message || 'Failed to update inbound' });
@@ -611,7 +684,7 @@ app.patch('/api/inbounds/:id', async (req, res) => {
 app.delete('/api/inbounds/:id', async (req, res) => {
   try {
     await prisma.inbound.delete({ where: { id: req.params.id } });
-    await reloadXrayService();
+    await reconcileAccess();
     res.json({ success: true });
   } catch (error) {
     res.status(500).json({ error: 'Failed to delete inbound' });
@@ -659,7 +732,8 @@ app.post('/api/ssl/request', async (req, res) => {
           keyPath: certInfo.keyPath,
           certIssuer: certInfo.issuer,
           certExpireDate: certInfo.expireDate,
-          customDomain: certInfo.domain
+          customDomain: certInfo.domain,
+          sni: certInfo.domain
         }
       });
     }
@@ -687,7 +761,8 @@ app.post('/api/ssl/save-custom', async (req, res) => {
           keyPath: certInfo.keyPath,
           certIssuer: certInfo.issuer,
           certExpireDate: certInfo.expireDate,
-          customDomain: certInfo.domain
+          customDomain: certInfo.domain,
+          sni: certInfo.domain
         }
       });
     }
@@ -730,7 +805,8 @@ app.get('/api/inbounds/:id/configs', async (req, res) => {
 
 // Real SNI Connection Tester Endpoint
 app.get('/api/sni/test', async (req, res) => {
-  const domain = (req.query.domain as string || 'yahoo.com').trim().toLowerCase();
+  const domain = typeof req.query.domain === 'string' ? req.query.domain.trim().toLowerCase() : 'yahoo.com';
+  if (!/^(?:[a-z0-9-]+\.)+[a-z]{2,63}$/.test(domain) || domain.length > 253) return res.status(400).json({ error: 'Invalid hostname.' });
   const startTime = Date.now();
 
   try {
@@ -946,9 +1022,9 @@ app.post('/api/nodes/tunnel-script', async (req, res) => {
     const params = {
       iranIp: iranIp || 'IRAN_SERVER_IP',
       kharejIp: kharejIp || hostIp,
-      tunnelPort: parseInt(tunnelPort || 8443),
-      targetInboundPort: parseInt(targetInboundPort || 443),
-      secret: secret || 'NyxSecret123',
+      tunnelPort: Number(tunnelPort ?? 8443),
+      targetInboundPort: Number(targetInboundPort ?? 443),
+      secret: secret || (tunnelType === 'ICMP_TUNNEL' ? String(crypto.randomInt(100000000, 1000000000)) : crypto.randomBytes(24).toString('base64url')),
       tunnelType: tunnelType || 'GOST',
       whiteDnsServer,
       whiteDomain,
@@ -961,16 +1037,17 @@ app.post('/api/nodes/tunnel-script', async (req, res) => {
 
     res.json({ iranScript, kharejScript, stepGuide });
   } catch (error) {
-    res.status(500).json({ error: 'Failed to generate tunnel script' });
+    res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to generate tunnel script' });
   }
 });
 
 // 5. Universal Subscription Endpoint (Public - Supports /api/sub/:uuid, /sub/:uuid, and /api/v1/client/subscribe)
 const handleSubscriptionRequest = async (req: express.Request, res: express.Response) => {
   try {
-    const rawUuid = (req.params.uuid || req.query.token || req.query.uuid || '') as string;
+    const rawUuid = req.params.uuid || req.query.token || req.query.uuid;
+    if (typeof rawUuid !== 'string' || !rawUuid) return res.sendStatus(400);
     let format = (req.query.format as string) || '';
-    const isp = (req.query.isp as string) || 'DEFAULT';
+    const isp = typeof req.query.isp === 'string' ? req.query.isp.slice(0, 64) : 'DEFAULT';
     const configHost = getConfigHost(req);
 
     // Auto-detect format based on client User-Agent if format query is not explicitly specified
@@ -988,7 +1065,7 @@ const handleSubscriptionRequest = async (req: express.Request, res: express.Resp
     // Try finding by user first, then by inbound
     const user = await prisma.user.findUnique({ where: { uuid: rawUuid } });
     if (user) {
-      if (user.status !== 'ACTIVE') {
+      if (user.status !== 'ACTIVE' || !hasRemainingAccess(user)) {
         res.setHeader('Content-Type', 'text/plain; charset=utf-8');
         return res.status(403).send('Subscription disabled or expired');
       }
@@ -996,7 +1073,7 @@ const handleSubscriptionRequest = async (req: express.Request, res: express.Resp
       // Standard Subscription Headers (v2rayNG, Sing-Box, Shadowrocket, Clash)
       const uploadBytes = 0;
       const downloadBytes = user.usedDataBytes || 0;
-      const totalBytes = user.dataLimitGb ? BigInt(user.dataLimitGb) * BigInt(1073741824) : 0n;
+      const totalBytes = user.dataLimitGb ? BigInt(Math.round(user.dataLimitGb * 2 ** 30)) : 0n;
       const expireEpoch = user.expireDate ? Math.floor(new Date(user.expireDate).getTime() / 1000) : 0;
       
       res.setHeader('Subscription-Userinfo', `upload=${uploadBytes}; download=${downloadBytes}; total=${totalBytes}; expire=${expireEpoch}`);
@@ -1005,7 +1082,9 @@ const handleSubscriptionRequest = async (req: express.Request, res: express.Resp
 
       // Sort inbounds by health score — best server first in every subscription
       const rawInbounds = await prisma.inbound.findMany({ where: { enabled: true } });
-      const inbounds = loadBalancer.sortInbounds(rawInbounds);
+      const inbounds = loadBalancer.sortInbounds(subscriptionInbounds(user, rawInbounds));
+      if (!inbounds.length) return res.status(404).send('No authorized inbound is available.');
+      if (format !== 'base64' && !inbounds.some(supportsNative)) return res.status(422).send('Use the Base64 subscription for this transport.');
 
       if (format === 'singbox') {
         res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -1023,11 +1102,12 @@ const handleSubscriptionRequest = async (req: express.Request, res: express.Resp
     const inbound = await prisma.inbound.findFirst({
       where: { OR: [{ uuid: rawUuid }, { id: rawUuid }] }
     });
-    if (!inbound || !inbound.enabled) {
+    if (!inbound || !inbound.enabled || !hasRemainingAccess(inbound)) {
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
       return res.status(404).send('Inbound subscription not found or disabled');
     }
 
+    if (format !== 'base64' && !supportsNative(inbound)) return res.status(422).send('Use the Base64 subscription for this transport.');
     const vlessLink = SubscriptionService.generateVlessLink(inbound as any, configHost, isp);
     if (format === 'singbox') {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
@@ -1055,18 +1135,19 @@ app.get('/api/subinfo/:uuid', async (req, res) => {
   try {
     const configHost = getConfigHost(req);
     const subBase = getSubscriptionBaseUrl(req);
-    const isp = (req.query.isp as string) || 'DEFAULT';
+    const isp = typeof req.query.isp === 'string' ? req.query.isp.slice(0, 64) : 'DEFAULT';
 
     const user = await prisma.user.findUnique({ where: { uuid: req.params.uuid } });
     if (user) {
+      if (user.status !== 'ACTIVE' || !hasRemainingAccess(user)) return res.sendStatus(403);
       const inbounds = await prisma.inbound.findMany({ where: { enabled: true } });
-      const vlessLinks = inbounds.map(inbound =>
+      const vlessLinks = subscriptionInbounds(user, inbounds).map(inbound =>
         SubscriptionService.generateVlessLink(user as any, inbound as any, configHost, isp)
       );
       const base64Sub = SubscriptionService.generateBase64Sub(user as any, inbounds as any[], configHost, isp);
       const singboxJson = SubscriptionService.generateSingBoxJson(user as any, inbounds as any[], configHost, isp);
       const clashYaml = SubscriptionService.generateClashYaml(user as any, inbounds as any[], configHost, isp);
-      const subUrl = `${subBase}/api/sub/${user.uuid}?isp=${isp}`;
+      const subUrl = `${subBase}/api/sub/${user.uuid}?isp=${encodeURIComponent(isp)}`;
 
       const subBrandName = (await prisma.systemSetting.findUnique({ where: { key: 'SUB_BRAND_NAME' } }))?.value || 'Nyx Panel';
       const subLogoUrl = (await prisma.systemSetting.findUnique({ where: { key: 'SUB_LOGO_URL' } }))?.value || '/logo_trans.png';
@@ -1109,7 +1190,7 @@ app.get('/api/subinfo/:uuid', async (req, res) => {
     const inbound = await prisma.inbound.findFirst({
       where: { OR: [{ uuid: req.params.uuid }, { id: req.params.uuid }] }
     });
-    if (!inbound) {
+    if (!inbound || !inbound.enabled || !hasRemainingAccess(inbound)) {
       return res.status(404).json({ error: 'Subscription or inbound not found.' });
     }
 
@@ -1117,7 +1198,7 @@ app.get('/api/subinfo/:uuid', async (req, res) => {
     const base64Sub = Buffer.from(vlessLink).toString('base64');
     const singboxJson = SubscriptionService.generateSingBoxJson(inbound as any, [inbound] as any[], configHost, isp);
     const clashYaml = SubscriptionService.generateClashYaml(inbound as any, [inbound] as any[], configHost, isp);
-    const subUrl = `${subBase}/api/sub/${inbound.uuid || inbound.id}?isp=${isp}`;
+    const subUrl = `${subBase}/api/sub/${inbound.uuid || inbound.id}?isp=${encodeURIComponent(isp)}`;
 
     const subBrandName = (await prisma.systemSetting.findUnique({ where: { key: 'SUB_BRAND_NAME' } }))?.value || 'Nyx Panel';
     const subLogoUrl = (await prisma.systemSetting.findUnique({ where: { key: 'SUB_LOGO_URL' } }))?.value || '/logo_trans.png';
@@ -1388,7 +1469,7 @@ app.post('/api/settings', async (req, res) => {
     }
 
     if (botToken !== undefined && botToken.trim()) {
-      initTelegramBot(botToken.trim(), SERVER_IP, reloadXrayService, (adminChatId || '').trim());
+      initTelegramBot(botToken.trim(), SERVER_IP, reconcileAccess, process.env.ADMIN_CHAT_ID, getSubscriptionBaseUrl);
     } else if (botToken !== undefined && !botToken.trim()) {
       stopTelegramBot();
     }
@@ -1405,12 +1486,78 @@ app.post('/api/settings', async (req, res) => {
 });
 
 // Xray service process manager
-async function reloadXrayService() {
+let pendingReload: Promise<void> = Promise.resolve();
+function reloadXrayService() {
+  return queueConfig(false);
+}
+
+function reconcileAccess() {
+  return queueConfig(false, true);
+}
+
+function queueConfig(rollback: boolean, enforceAccess = false) {
+  const next = pendingReload.then(async () => {
+    try {
+      await applyXrayConfig(rollback);
+    } catch (error) {
+      if (enforceAccess) {
+        // The database may have revoked credentials that the current child still accepts.
+        await stopXray();
+        xrayLastError = error instanceof Error ? error.message : String(error);
+      }
+      throw error;
+    }
+  });
+  pendingReload = next.catch(() => {});
+  return next;
+}
+
+async function stopXray() {
+  const child = xrayProcess;
+  if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return;
+  isXrayRunning = false;
+  bridgeEnabled = false;
+  await new Promise<void>(resolve => {
+    const killTimer = setTimeout(() => child.kill('SIGKILL'), 1500);
+    child.once('exit', () => { clearTimeout(killTimer); resolve(); });
+    child.kill('SIGTERM');
+  });
+}
+
+async function launchXray(configPath: string) {
+  const child = spawn(xrayBinaryPath, ['run', '-config', configPath], { stdio: ['ignore', 'ignore', 'pipe'] });
+  xrayProcess = child;
+  let diagnostic = '';
+  child.stderr.on('data', data => { diagnostic = (diagnostic + data.toString()).slice(-2048); });
+  child.once('exit', () => {
+    if (xrayProcess === child) {
+      isXrayRunning = false;
+      xrayLastError = diagnostic || 'Xray exited';
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(resolve, 500);
+    child.once('error', err => { clearTimeout(timer); reject(err); });
+    child.once('exit', () => { clearTimeout(timer); reject(new Error(diagnostic || 'Xray exited during startup')); });
+  });
+  XrayStatsService.coreStarted();
+  isXrayRunning = true;
+  xrayLastError = '';
+}
+
+async function applyXrayConfig(rollback: boolean) {
+  let accessChanged = false;
   try {
+    if (isXrayRunning) {
+      accessChanged = await XrayStatsService.syncTraffic(xrayBinaryPath, prisma).catch(() => {
+        console.warn('[Nyx Server] Could not collect counters before reloading Xray.');
+        return false;
+      });
+    }
     const inbounds = await prisma.inbound.findMany({ where: { enabled: true } });
     const users = await prisma.user.findMany({ where: { status: 'ACTIVE' } });
 
-    const formattedInbounds = inbounds.map(i => ({
+    const formattedInbounds = inbounds.filter(hasRemainingAccess).map(i => ({
       id: i.id,
       uuid: i.uuid,
       remark: i.remark,
@@ -1433,7 +1580,7 @@ async function reloadXrayService() {
       ssCipher: i.ssCipher || undefined          // Shadowsocks cipher method
     }));
 
-    const formattedUsers = users.map(u => ({
+    const formattedUsers = users.filter(hasRemainingAccess).map(u => ({
       id: u.id,
       username: u.username,
       uuid: u.uuid,
@@ -1452,7 +1599,7 @@ async function reloadXrayService() {
       endpoint: warpSetting.endpoint
     } : undefined;
 
-    const jsonConfig = generateXrayJsonConfig(formattedInbounds, formattedUsers, warpOptions);
+    let jsonConfig = generateXrayJsonConfig(formattedInbounds, formattedUsers, warpOptions);
     const binDir = path.join(process.cwd(), 'bin');
     if (!fs.existsSync(binDir)) fs.mkdirSync(binDir, { recursive: true });
 
@@ -1460,89 +1607,35 @@ async function reloadXrayService() {
     const realConfigPath = path.join(binDir, 'config.json');
     const backupConfigPath = path.join(binDir, 'config.backup.json');
 
-    // 1. Write candidate config to temporary test file
-    fs.writeFileSync(testConfigPath, JSON.stringify(jsonConfig, null, 2));
-
-    // 2. Perform Atomic Configuration Validation (-test)
-    if (xrayBinaryPath && fs.existsSync(xrayBinaryPath)) {
-      try {
-        const { execSync } = require('child_process');
-        execSync(`"${xrayBinaryPath}" -test -config "${testConfigPath}"`, { stdio: 'pipe' });
-        console.log('[Nyx Server] ✅ Candidate Xray configuration passed atomic validation test (-test)!');
-      } catch (testErr: any) {
-        const testOutput = testErr.stderr?.toString() || testErr.stdout?.toString() || testErr.message;
-        console.error('[Nyx Server] ❌ Candidate Xray configuration failed -test validation!\n', testOutput);
-        throw new Error(`پیکربندی جدید Xray نامعتبر است و رد شد:\n${testOutput}`);
+    if (rollback) {
+      if (!fs.existsSync(backupConfigPath)) throw new Error('No previous configuration available.');
+      const saved = JSON.parse(fs.readFileSync(backupConfigPath, 'utf8'));
+      const accounts = (config: typeof jsonConfig) => config.inbounds.map(i =>
+        JSON.stringify([i.tag, i.protocol, i.settings])).sort();
+      if (JSON.stringify(accounts(saved)) !== JSON.stringify(accounts(jsonConfig))) {
+        throw new Error('The snapshot belongs to a different set of accounts or inbounds.');
       }
+      jsonConfig = saved;
     }
-
-    // 3. Promote test config to real config & create backup snapshot
+    if (!xrayBinaryPath) throw new Error('Xray binary unavailable');
+    const candidate = JSON.stringify(jsonConfig, null, 2);
+    if (!rollback && isXrayRunning && fs.existsSync(realConfigPath) && fs.readFileSync(realConfigPath, 'utf8') === candidate) return;
+    fs.writeFileSync(testConfigPath, candidate, { mode: 0o600 });
+    fs.chmodSync(testConfigPath, 0o600);
+    await runFile(xrayBinaryPath, ['run', '-test', '-config', testConfigPath], { timeout: 15000 });
+    await stopXray();
+    await launchXray(testConfigPath);
+    bridgeEnabled = jsonConfig.inbounds.some(i => i.port === 10001 && i.streamSettings?.network === 'ws' && i.streamSettings.security === 'none');
     if (fs.existsSync(realConfigPath)) {
-      try {
-        fs.copyFileSync(realConfigPath, backupConfigPath);
-      } catch (e) { }
+      fs.copyFileSync(realConfigPath, backupConfigPath);
+      fs.chmodSync(backupConfigPath, 0o600);
     }
-    fs.copyFileSync(testConfigPath, realConfigPath);
-    console.log(`[Nyx Server] Saved validated Xray configuration to: ${realConfigPath}`);
-
-    // Unblock firewall ports for all active inbounds automatically
-    if (process.platform !== 'win32') {
-      const { execSync } = require('child_process');
-      for (const inb of inbounds) {
-        try {
-          execSync(`iptables -I INPUT -p tcp --dport ${inb.port} -j ACCEPT 2>/dev/null || true`);
-          execSync(`iptables -I INPUT -p udp --dport ${inb.port} -j ACCEPT 2>/dev/null || true`);
-          execSync(`ufw allow ${inb.port}/tcp 2>/dev/null || true`);
-          execSync(`ufw allow ${inb.port}/udp 2>/dev/null || true`);
-        } catch (e) { }
-      }
-    }
-
-    // Restart Xray-core child process safely
-    if (xrayBinaryPath) {
-      // Kill only the xray child we spawned (by PID) to avoid collateral kills
-      if (xrayProcess) {
-        try { xrayProcess.kill('SIGKILL'); } catch (e) { }
-        xrayProcess = null;
-      }
-      if (process.platform !== 'win32') {
-        const { execSync } = require('child_process');
-        try {
-          // Use 'xray run' pattern to avoid matching unrelated processes
-          execSync('pkill -9 -f "xray run" 2>/dev/null || true');
-          execSync('fuser -k -9 10085/tcp 2>/dev/null || true');
-        } catch (e) { }
-      }
-      await new Promise(r => setTimeout(r, 400));
-
-      xrayProcess = execFile(xrayBinaryPath, ['run', '-config', realConfigPath], (err, stdout, stderr) => {
-        if (err && !err.killed) {
-          isXrayRunning = false;
-          xrayLastError = stderr || err.message;
-          console.error('[Nyx Server] ❌ Xray process exited with error:', err.message);
-          if (stderr) console.error('[Nyx Server] Xray stderr:', stderr);
-        }
-      });
-
-      if (xrayProcess.stdout) {
-        xrayProcess.stdout.on('data', (data) => console.log(`[Xray] ${data.toString().trim()}`));
-      }
-      if (xrayProcess.stderr) {
-        xrayProcess.stderr.on('data', (data) => console.warn(`[Xray Log] ${data.toString().trim()}`));
-      }
-
-      setTimeout(() => {
-        if (xrayProcess && xrayProcess.exitCode === null && !xrayProcess.killed) {
-          isXrayRunning = true;
-          xrayLastError = '';
-          console.log(`[Nyx Server] ✅ Xray-core child process running smoothly on PID: ${xrayProcess.pid}`);
-        } else {
-          isXrayRunning = false;
-          console.error('[Nyx Server] ❌ Xray-core process failed to start or crashed.');
-        }
-      }, 1000);
-    }
+    fs.renameSync(testConfigPath, realConfigPath);
   } catch (error: any) {
+    if (accessChanged) {
+      await stopXray();
+      xrayLastError = error.message;
+    }
     console.error('[Nyx Server] Error reloading Xray configuration:', error.message);
     throw error;
   }
@@ -1551,19 +1644,10 @@ async function reloadXrayService() {
 // 1-Click Rollback Xray Config API Endpoint
 app.post('/api/system/rollback-xray', async (req, res) => {
   try {
-    const binDir = path.join(process.cwd(), 'bin');
-    const realConfigPath = path.join(binDir, 'config.json');
-    const backupConfigPath = path.join(binDir, 'config.backup.json');
-
-    if (!fs.existsSync(backupConfigPath)) {
-      return res.status(400).json({ error: 'هیچ اسنپ‌شات بکاپی برای بازگردانی وجود ندارد.' });
-    }
-
-    fs.copyFileSync(backupConfigPath, realConfigPath);
-    await reloadXrayService();
-    res.json({ success: true, message: 'پیکربندی Xray با موفقیت به اسنپ‌شات قبلی بازگردانی شد.' });
+    await queueConfig(true);
+    res.json({ success: true, message: 'Previous runtime configuration applied.' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Rollback failed' });
+    res.status(409).json({ error: err.message });
   }
 });
 
@@ -1613,7 +1697,7 @@ async function start() {
             remark: '⚡ Cynet-Default-VIP',
             protocol: 'vless', port: 443, network: 'tcp', security: 'reality',
             sni: 'ebanking.banksepah.ir', privateKey: keys.privateKey, publicKey: keys.publicKey,
-            shortId: '6ba7b810', enableFragment: true, maxDevices: 2
+            shortId: crypto.randomBytes(8).toString('hex'), enableFragment: true, maxDevices: 2
           }
         });
       }
@@ -1632,10 +1716,10 @@ async function start() {
       }
     }
 
-    await reloadXrayService();
+    await reloadXrayService().catch(err => { xrayLastError = err.message; });
 
     // Start live Xray traffic sync (pass shared prisma + reload callback so expired users are kicked immediately)
-    XrayStatsService.startTrafficSyncLoop(xrayBinaryPath, prisma, 20000, reloadXrayService);
+    XrayStatsService.startTrafficSyncLoop(xrayBinaryPath, prisma, 20000, reconcileAccess);
 
     // Start Auto-Failover background monitoring daemon (checks every 60 seconds)
     autoFailoverService.startDaemon(prisma, reloadXrayService, 60000);
@@ -1672,7 +1756,8 @@ async function start() {
     const activeToken = dbBotToken?.value || process.env.BOT_TOKEN || '';
     const activeAdminChatId = dbAdminChatId?.value || process.env.ADMIN_CHAT_ID || '';
     if (activeToken) {
-      initTelegramBot(activeToken, SERVER_IP, reloadXrayService, activeAdminChatId);
+      process.env.ADMIN_CHAT_ID = activeAdminChatId;
+      initTelegramBot(activeToken, SERVER_IP, reconcileAccess, activeAdminChatId, getSubscriptionBaseUrl);
     }
 
     // SPA fallback is handled by the global app.get('*') route registered above.
@@ -1681,14 +1766,7 @@ async function start() {
     server.on('upgrade', (req, socket, head) => {
       const url = req.url || '';
       if (
-        url.startsWith('/nyx') ||
-        url.startsWith('/ws') ||
-        url.startsWith('/vless') ||
-        url.startsWith('/vmess') ||
-        url.startsWith('/trojan') ||
-        url.startsWith('/xhttp') ||
-        url.startsWith('/nyx-xhttp') ||
-        url.startsWith('/grpc')
+        bridgeEnabled && isXrayRunning && url.split('?')[0] === '/nyx'
       ) {
         console.log(`[WS Bridge] 🔄 Proxying incoming WebSocket connection: ${url}`);
         const xraySocket = net.connect({ port: 10001, host: '127.0.0.1' }, () => {
@@ -1729,7 +1807,11 @@ async function start() {
     });
   } catch (error) {
     console.error('Failed to start Nyx Server:', error);
+    process.exit(1);
   }
 }
 
+process.on('exit', () => xrayProcess?.kill());
+process.once('SIGTERM', () => process.exit(0));
+process.once('SIGINT', () => process.exit(0));
 start();

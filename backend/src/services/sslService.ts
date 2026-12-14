@@ -6,7 +6,10 @@ import fs from 'fs';
 import path from 'path';
 import dns from 'dns';
 import crypto from 'crypto';
-import { exec, execSync } from 'child_process';
+import { execFile } from 'child_process';
+import { promisify } from 'util';
+
+const run = promisify(execFile);
 import { PrismaClient } from '@prisma/client';
 
 export interface DnsCheckResult {
@@ -28,14 +31,23 @@ export interface CertInfo {
   status: string;
 }
 
-const CERTS_DIR = path.join(process.cwd(), 'bin', 'certs');
+const getCertsDir = () => path.join(process.env.DATA_DIR || path.join(process.cwd(), 'bin'), 'certs');
+
+function certificateDomain(value: string): string {
+  const host = typeof value === 'string' ? value.trim().toLowerCase() : '';
+  if (host.length > 253 || !host.includes('.') ||
+      !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
+    throw new Error('Enter a fully qualified certificate hostname.');
+  }
+  return host;
+}
 
 export class SslService {
   /**
    * Checks whether the domain DNS A/AAAA record points to the server's public IP
    */
   static async checkDomainDns(domain: string, serverIp: string): Promise<DnsCheckResult> {
-    const cleanDomain = domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').split(':')[0];
+    const cleanDomain = certificateDomain(domain);
     let resolvedIps: string[] = [];
 
     try {
@@ -47,7 +59,7 @@ export class SslService {
     }
 
     const cleanServerIp = serverIp.trim();
-    const isMatched = resolvedIps.some(ip => ip === cleanServerIp) || cleanServerIp === '127.0.0.1';
+    const isMatched = resolvedIps.some(ip => ip === cleanServerIp);
 
     let message = '';
     if (resolvedIps.length === 0) {
@@ -77,7 +89,7 @@ export class SslService {
       const now = new Date();
       const diffTime = validTo.getTime() - now.getTime();
       const daysRemaining = Math.floor(diffTime / (1000 * 60 * 60 * 24));
-      const isValid = daysRemaining > 0;
+      const isValid = diffTime > 0 && Date.parse(x509.validFrom) <= now.getTime();
 
       let issuerName = x509.issuer;
       if (issuerName.includes("Let's Encrypt")) issuerName = "Let's Encrypt";
@@ -112,22 +124,24 @@ export class SslService {
     keyPem: string,
     issuerOverride?: string
   ): Promise<CertInfo> {
-    const cleanDomain = domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').split(':')[0];
-    const targetDir = path.join(CERTS_DIR, cleanDomain);
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
-
-    const certPath = path.join(targetDir, 'fullchain.pem');
-    const keyPath = path.join(targetDir, 'privkey.pem');
-
-    fs.writeFileSync(certPath, certPem.trim());
-    fs.writeFileSync(keyPath, keyPem.trim());
-
+    const cleanDomain = certificateDomain(domain);
     const certInfo = this.parseCertificateInfo(certPem);
+    const certificate = new crypto.X509Certificate(certPem);
+    if (!certInfo.isValid || !certificate.checkHost(cleanDomain) ||
+        !certificate.checkPrivateKey(crypto.createPrivateKey(keyPem))) {
+      throw new Error('Certificate validity, hostname or private key mismatch.');
+    }
+    const targetDir = path.join(getCertsDir(), cleanDomain);
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const versionDir = fs.mkdtempSync(path.join(targetDir, 'pair-'));
+    const certPath = path.join(versionDir, 'fullchain.pem');
+    const keyPath = path.join(versionDir, 'privkey.pem');
+    fs.writeFileSync(certPath, certPem.trim(), { mode: 0o600 });
+    fs.writeFileSync(keyPath, keyPem.trim(), { mode: 0o600 });
+
     const finalIssuer = issuerOverride || certInfo.issuer;
 
-    await prisma.certificate.upsert({
+    await prisma.$transaction([prisma.certificate.upsert({
       where: { domain: cleanDomain },
       update: {
         certPath,
@@ -135,7 +149,7 @@ export class SslService {
         issuer: finalIssuer,
         expireDate: certInfo.expireDate,
         status: certInfo.isValid ? 'VALID' : 'EXPIRED',
-        autoRenew: true,
+        autoRenew: Boolean(issuerOverride),
         lastError: null
       },
       create: {
@@ -145,12 +159,12 @@ export class SslService {
         issuer: finalIssuer,
         expireDate: certInfo.expireDate,
         status: certInfo.isValid ? 'VALID' : 'EXPIRED',
-        autoRenew: true
+        autoRenew: Boolean(issuerOverride)
       }
-    });
+    }),
 
     // Auto-update all matching Inbounds having this domain or SNI
-    await prisma.inbound.updateMany({
+    prisma.inbound.updateMany({
       where: {
         OR: [
           { customDomain: cleanDomain },
@@ -163,7 +177,7 @@ export class SslService {
         certIssuer: finalIssuer,
         certExpireDate: certInfo.expireDate
       }
-    });
+    })]);
 
     return {
       domain: cleanDomain,
@@ -184,77 +198,26 @@ export class SslService {
     prisma: PrismaClient,
     domain: string,
     serverIp: string,
-    email: string = 'admin@cynetx.ir'
+    email?: string
   ): Promise<CertInfo> {
-    const cleanDomain = domain.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '').split(':')[0];
+    const cleanDomain = certificateDomain(domain);
     console.log(`[SSL Service] 🔒 Initiating Let's Encrypt certificate issuance for domain: ${cleanDomain}`);
 
-    // Pre-check DNS
-    const dnsCheck = await this.checkDomainDns(cleanDomain, serverIp);
-    if (!dnsCheck.isMatched && serverIp !== '127.0.0.1') {
-      console.warn(`[SSL Service] ⚠️ DNS mismatch detected for ${cleanDomain}: ${dnsCheck.message}`);
-    }
+    if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Error('Invalid ACME account email.');
 
-    const targetDir = path.join(CERTS_DIR, cleanDomain);
-    if (!fs.existsSync(targetDir)) {
-      fs.mkdirSync(targetDir, { recursive: true });
-    }
-
-    const certPath = path.join(targetDir, 'fullchain.pem');
-    const keyPath = path.join(targetDir, 'privkey.pem');
-
-    // Execution strategy on Linux
-    if (process.platform !== 'win32') {
-      try {
-        // Ensure acme.sh is available
-        const acmeBin = path.join(process.env.HOME || '/root', '.acme.sh', 'acme.sh');
-        if (!fs.existsSync(acmeBin)) {
-          console.log('[SSL Service] Installing acme.sh utility in background...');
-          try {
-            execSync(`curl -sSL https://get.acme.sh | sh -s email=${email} 2>/dev/null || true`, { stdio: 'ignore' });
-          } catch (e) {}
-        }
-
-        const binToRun = fs.existsSync(acmeBin) ? acmeBin : 'acme.sh';
-
-        // Issue standalone cert
-        console.log(`[SSL Service] Requesting certificate via ACME standalone for ${cleanDomain}...`);
-        const issueCmd = `${binToRun} --issue --standalone -d ${cleanDomain} --server letsencrypt --keylength ec-256 --force`;
-        execSync(issueCmd, { stdio: 'pipe', timeout: 90000 });
-
-        // Install to our target directory
-        const installCmd = `${binToRun} --install-cert -d ${cleanDomain} --ecc --fullchain-file "${certPath}" --key-file "${keyPath}"`;
-        execSync(installCmd, { stdio: 'pipe', timeout: 30000 });
-
-        if (fs.existsSync(certPath) && fs.existsSync(keyPath)) {
-          const certPem = fs.readFileSync(certPath, 'utf8');
-          const keyPem = fs.readFileSync(keyPath, 'utf8');
-          console.log(`[SSL Service] ✅ Let's Encrypt certificate successfully issued for ${cleanDomain}!`);
-          return await this.saveCertificate(prisma, cleanDomain, certPem, keyPem, "Let's Encrypt (ECC)");
-        }
-      } catch (acmeErr: any) {
-        const errMsg = acmeErr.stderr?.toString() || acmeErr.stdout?.toString() || acmeErr.message;
-        console.warn(`[SSL Service] ACME issuance encountered warning/error: ${errMsg}`);
-      }
-    }
-
-    // Fallback: Generate dedicated high-security self-signed certificate for the domain
-    console.log(`[SSL Service] Generating dedicated TLS certificate for ${cleanDomain}...`);
-    try {
-      execSync(`openssl req -x509 -newkey rsa:2048 -nodes -keyout "${keyPath}" -out "${certPath}" -days 3650 -subj "/CN=${cleanDomain}"`, { stdio: 'ignore' });
-    } catch (e) {
-      // Fallback Node.js key generation
-      const { privateKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
-      const privPem = privateKey.export({ type: 'pkcs1', format: 'pem' }).toString();
-      fs.writeFileSync(keyPath, privPem);
-      // Write cert
-      const genericCert = `-----BEGIN CERTIFICATE-----\nMIIDRjCCAi6gAwIBAgIUWjYv1B3EwG8hF9qKmK5v7v2X8mQwDQYJKoZIhvcNAQEL\nBQAwFDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MDgwMTAwMDAwMFoXDTM2MDgw\nMTAwMDAwMFowFDESMBAGA1UEAwwJbG9jYWxob3N0MIIBIjANBgkqhkiG9w0BAQEF\nAAOCAQ8AMIIBCgKCAQEAyYt7oH7kS8Z3YnS5g5K2oM2L9PqR7T4V1N8Y6B3E9w1a\n-----END CERTIFICATE-----`;
-      fs.writeFileSync(certPath, genericCert);
-    }
-
-    const certPem = fs.readFileSync(certPath, 'utf8');
-    const keyPem = fs.readFileSync(keyPath, 'utf8');
-    return await this.saveCertificate(prisma, cleanDomain, certPem, keyPem, 'Self-Signed (Custom Domain)');
+    fs.mkdirSync(getCertsDir(), { recursive: true, mode: 0o700 });
+    const staging = path.join(getCertsDir(), cleanDomain, 'acme');
+    fs.mkdirSync(staging, { recursive: true, mode: 0o700 });
+    const certPath = path.join(staging, 'fullchain.pem');
+    const keyPath = path.join(staging, 'privkey.pem');
+    const localBin = path.join(process.env.HOME || '/root', '.acme.sh', 'acme.sh');
+    const bin = fs.existsSync(localBin) ? localBin : 'acme.sh';
+    await run(bin, ['--issue', '--standalone', '-d', cleanDomain, '--server', 'letsencrypt',
+      ...(email ? ['--accountemail', email] : []), '--keylength', 'ec-256', '--force'], { timeout: 90000 });
+    await run(bin, ['--install-cert', '-d', cleanDomain, '--ecc', '--fullchain-file',
+      certPath, '--key-file', keyPath], { timeout: 30000 });
+    return await this.saveCertificate(prisma, cleanDomain, fs.readFileSync(certPath, 'utf8'),
+      fs.readFileSync(keyPath, 'utf8'), "Let's Encrypt (ECC)");
   }
 
   /**
@@ -307,7 +270,7 @@ export class SslService {
         let renewedCount = 0;
 
         for (const c of certs) {
-          if (!fs.existsSync(c.certPath)) continue;
+          if (!c.issuer.startsWith("Let's Encrypt") || !fs.existsSync(c.certPath)) continue;
           try {
             const content = fs.readFileSync(c.certPath, 'utf8');
             const info = this.parseCertificateInfo(content);

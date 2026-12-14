@@ -146,7 +146,7 @@
         <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
           <!-- Gost v3 -->
           <div 
-            @click="params.tunnelType = 'GOST'"
+            @click="selectTunnel('GOST')"
             :class="[
               'p-3.5 rounded-2xl border cursor-pointer transition-all space-y-1',
               params.tunnelType === 'GOST' 
@@ -155,17 +155,17 @@
             ]"
           >
             <div class="flex items-center justify-between font-bold text-xs">
-              <span class="text-amber-300">🚀 Gost v3 (MWS - پیشنهادی)</span>
+              <span class="text-amber-300">🚀 GOST v3 (MWS)</span>
               <span v-if="params.tunnelType === 'GOST'" class="text-[10px] bg-amber-400 text-gray-950 px-2 py-0.5 rounded-full font-bold">انتخاب‌شده</span>
             </div>
             <p class="text-[11px] text-gray-400 leading-relaxed">
-              تونل وب‌سوکت مالتی‌پلکس رمزشده با بیشترین پهنای باند و کمترین تاخیر؛ بالاترین پایداری در شبکه ایران.
+              ارسال ترافیک TCP از طریق WebSocket به اینباند Xray روی سرور مقصد.
             </p>
           </div>
 
           <!-- Rathole -->
           <div 
-            @click="params.tunnelType = 'RATHOLE'"
+            @click="selectTunnel('RATHOLE')"
             :class="[
               'p-3.5 rounded-2xl border cursor-pointer transition-all space-y-1',
               params.tunnelType === 'RATHOLE' 
@@ -178,13 +178,13 @@
               <span v-if="params.tunnelType === 'RATHOLE'" class="text-[10px] bg-indigo-400 text-gray-950 px-2 py-0.5 rounded-full font-bold">انتخاب‌شده</span>
             </div>
             <p class="text-[11px] text-gray-400 leading-relaxed">
-              نوشته شده با زبان راست، مصرف رم زیر ۱۰ مگابایت؛ فوق‌العاده سبک و بهینه برای سرورهای ضعیف ایران.
+              رلهٔ معکوس TCP. کلاینت Rathole روی میزبان Xray و سرور Rathole روی رلهٔ عمومی اجرا می‌شود.
             </p>
           </div>
 
           <!-- ICMP Ping Tunnel -->
           <div 
-            @click="params.tunnelType = 'ICMP_TUNNEL'"
+            @click="selectTunnel('ICMP_TUNNEL')"
             :class="[
               'p-3.5 rounded-2xl border cursor-pointer transition-all space-y-1',
               params.tunnelType === 'ICMP_TUNNEL' 
@@ -193,17 +193,17 @@
             ]"
           >
             <div class="flex items-center justify-between font-bold text-xs">
-              <span class="text-rose-300">🚨 ICMP Ping Tunnel (ضد قطعی پورت)</span>
+              <span class="text-rose-300">🚨 PingTunnel (ICMP)</span>
               <span v-if="params.tunnelType === 'ICMP_TUNNEL'" class="text-[10px] bg-rose-400 text-gray-950 px-2 py-0.5 rounded-full font-bold">انتخاب‌شده</span>
             </div>
             <p class="text-[11px] text-gray-400 leading-relaxed">
-              عبور پکت‌ها از بستر پینگ ICMP (لایه ۳)؛ زمانی که تمام پورت‌های TCP و UDP مسدود شده‌اند کار می‌کند.
+              ارسال ترافیک از طریق ICMP. هر دو میزبان باید بتوانند بسته‌های ICMP را رد و بدل کنند.
             </p>
           </div>
 
           <!-- White DNS Tunnel -->
           <div 
-            @click="params.tunnelType = 'WHITE_DNS_TUNNEL'"
+            @click="selectTunnel('WHITE_DNS_TUNNEL')"
             :class="[
               'p-3.5 rounded-2xl border cursor-pointer transition-all space-y-1',
               params.tunnelType === 'WHITE_DNS_TUNNEL' 
@@ -212,17 +212,17 @@
             ]"
           >
             <div class="flex items-center justify-between font-bold text-xs">
-              <span class="text-cyan-300">🌐 White DNS Tunnel (پورت ۵۳)</span>
+              <span class="text-cyan-300">🌐 DNSTT (DNS)</span>
               <span v-if="params.tunnelType === 'WHITE_DNS_TUNNEL'" class="text-[10px] bg-cyan-400 text-gray-950 px-2 py-0.5 rounded-full font-bold">انتخاب‌شده</span>
             </div>
             <p class="text-[11px] text-gray-400 leading-relaxed">
-              ارسال پکت‌ها در قالب کوئری‌های DNS از روی پورت ۵۳ دامنه‌های لیست سفید و سرورهای داخلی.
+              تونل DNS با دامنهٔ اختصاصی. به Go و کلید عمومی سرور نیاز دارد.
             </p>
           </div>
 
           <!-- Native IP Forwarding -->
           <div 
-            @click="params.tunnelType = 'IPV6_RELAY'"
+            @click="selectTunnel('IPV6_RELAY')"
             :class="[
               'p-3.5 rounded-2xl border cursor-pointer transition-all space-y-1 sm:col-span-2 lg:col-span-2',
               params.tunnelType === 'IPV6_RELAY' 
@@ -244,11 +244,11 @@
       <!-- Additional DNS Tunnel Fields -->
       <div v-if="params.tunnelType === 'WHITE_DNS_TUNNEL'" class="grid grid-cols-1 md:grid-cols-2 gap-4 p-4 rounded-2xl bg-cyan-950/20 border border-cyan-500/20">
         <div>
-          <label class="block text-xs text-gray-300 mb-1 font-semibold">{{ t('whiteDnsIpLabel') }}</label>
+          <label class="block text-xs text-gray-300 mb-1 font-semibold">{{ currentLang === 'fa' ? 'میزبان سرویس DoH' : 'DoH resolver hostname' }}</label>
           <input 
             v-model="params.whiteDnsServer"
             type="text" 
-            placeholder="178.22.122.100"
+            placeholder="dns.google"
             dir="ltr"
             class="w-full bg-white/[0.03] border border-white/[0.08] rounded-xl px-3 py-2 text-xs text-white font-mono text-left outline-none"
           />
@@ -258,7 +258,7 @@
           <input 
             v-model="params.whiteDomain"
             type="text" 
-            placeholder="tunnel.nyx.ir"
+            placeholder="tunnel.example.com"
             dir="ltr"
             class="w-full bg-white/[0.03] border border-white/[0.08] rounded-xl px-3 py-2 text-xs text-white font-mono text-left outline-none"
           />
@@ -377,22 +377,26 @@ import { t, currentLang } from '../i18n';
 
 const props = defineProps<{ toast?: (msg: string, type?: 'success' | 'error' | 'info') => void }>();
 
+function generateSecret() {
+  return Array.from(crypto.getRandomValues(new Uint8Array(24)), byte => byte.toString(16).padStart(2, '0')).join('');
+}
+
 const params = ref({
   iranIp: '',
   kharejIp: '',
   tunnelPort: 8443,
   targetInboundPort: 443,
-  secret: 'NyxSecretKey_' + Math.random().toString(36).substring(2, 8).toUpperCase(),
+  secret: generateSecret(),
   tunnelType: 'GOST' as 'GOST' | 'RATHOLE' | 'ICMP_TUNNEL' | 'WHITE_DNS_TUNNEL' | 'IPV6_RELAY',
-  whiteDnsServer: '178.22.122.100',
-  whiteDomain: 'tunnel.nyx.ir'
+  whiteDnsServer: 'dns.google',
+  whiteDomain: ''
 });
 
 const generated = ref(false);
 const generating = ref(false);
 const iranScript = ref('');
 const kharejScript = ref('');
-const stepGuide = ref<any>(null);
+const stepGuide = ref<{ steps: { title: string; iranStep: string; kharejStep: string }[] } | null>(null);
 
 onMounted(() => {
   // Auto-detect current Kharej server IP from browser URL
@@ -402,7 +406,15 @@ onMounted(() => {
 });
 
 function generateRandomSecret() {
-  params.value.secret = 'NyxSec_' + Math.random().toString(36).substring(2, 10).toUpperCase() + '_' + Math.floor(1000 + Math.random() * 9000);
+  params.value.secret = params.value.tunnelType === 'ICMP_TUNNEL'
+    ? String(100000000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000000)
+    : generateSecret();
+}
+
+function selectTunnel(type: typeof params.value.tunnelType) {
+  const wasIcmp = params.value.tunnelType === 'ICMP_TUNNEL';
+  params.value.tunnelType = type;
+  if (wasIcmp !== (type === 'ICMP_TUNNEL')) generateRandomSecret();
 }
 
 async function generateScripts() {
@@ -420,7 +432,8 @@ async function generateScripts() {
     generated.value = true;
     props.toast?.(t('tunnelScriptsSuccess'), 'success');
   } catch (err) {
-    props.toast?.(t('tunnelScriptError'), 'error');
+    const detail = axios.isAxiosError(err) ? err.response?.data?.error : undefined;
+    props.toast?.(detail || t('tunnelScriptError'), 'error');
   } finally {
     generating.value = false;
   }

@@ -92,11 +92,11 @@ class PanicModeManager {
       `🔴 <b>حالت اضطراری Nyx فعال شد!</b>\n` +
       `━━━━━━━━━━━━━━━━━━━━━━━━\n` +
       `⏰ زمان: ${new Date().toLocaleTimeString('fa-IR')}\n` +
-      `🌐 وضعیت: <b>قطعی کامل اینترنت بین‌الملل</b>\n\n` +
+      `🌐 وضعیت: <b>هر چهار آزمون اتصال از این سرور ناموفق بودند</b>\n\n` +
       `📊 <b>وضعیت ۴ مسیر اتصال:</b>\n` +
       `${pathLines}\n\n` +
       `🛡️ <b>اقدامات اتوماتیک فعال:</b>\n` +
-      `• تمام سابسکریپشن‌ها به مسیرهای اضطراری هدایت شدند\n` +
+      `• نتیجهٔ آزمون‌ها در پنل قابل مشاهده است\n` +
       `• مانیتورینگ مداوم فعال است — بازیابی خودکار اعلام می‌شود\n\n` +
       `<i>Nyx Quantum MultiPath Engine — Emergency Protocol Active</i>`;
 
@@ -142,7 +142,7 @@ class PanicModeManager {
       `⚡ بهترین مسیر: <b>${bestPath?.label_fa || '—'}</b> (${bestPath?.latencyMs ?? '?'}ms)\n` +
       `🔄 وضعیت شبکه: <b>${health}</b>\n` +
       `⏰ زمان بازیابی: ${new Date().toLocaleTimeString('fa-IR')}\n\n` +
-      `<i>سیستم به حالت عادی بازگشت. همه سابسکریپشن‌ها فعال هستند.</i>`;
+      `<i>دست‌کم یک مسیر پایش‌شده دوباره پاسخ داد.</i>`;
 
     console.log(`[Panic Mode] ✅ RESOLVED — Duration: ${mins}m ${secs}s — Best path now: ${snap.bestPath}`);
 

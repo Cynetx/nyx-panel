@@ -1,5 +1,5 @@
 import { execFileSync } from 'child_process';
-import { createPrivateKey } from 'crypto';
+import { generateKeyPairSync, createPrivateKey, X509Certificate, createHash } from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -39,6 +39,14 @@ export function validateInboundCompatibility(inbound: { protocol?: string; netwo
   const net = (inbound.network || 'tcp').toLowerCase();
   const sec = (inbound.security || 'reality').toLowerCase();
 
+  if (!['tcp', 'ws', 'grpc', 'xhttp', 'splithttp'].includes(net) ||
+      !['vless', 'vmess', 'trojan', 'shadowsocks'].includes(proto) ||
+      !['tls', 'reality', 'none'].includes(sec)) return { valid: false, error: 'Unknown protocol, transport or security.' };
+  if (proto === 'shadowsocks' && (net !== 'tcp' || sec !== 'none'))
+    return { valid: false, error: 'Shadowsocks export requires TCP and native encryption.' };
+  if (proto === 'vmess' && sec === 'reality')
+    return { valid: false, error: 'VMess share links cannot represent REALITY.' };
+
   if (sec === 'reality') {
     if (net === 'ws' || net === 'websocket') {
       return {
@@ -55,62 +63,15 @@ export function validateInboundCompatibility(inbound: { protocol?: string; netwo
     };
   }
 
-  if (proto === 'shadowsocks') {
-    if (sec === 'reality') {
-      return {
-        valid: false,
-        error: 'Shadowsocks با REALITY سازگار نیست. برای Shadowsocks از None یا TLS استفاده کنید.'
-      };
-    }
-  }
-
   return { valid: true };
 }
 
 export function generateX25519Keypair(xrayExecPath?: string): { privateKey: string; publicKey: string } {
-  const candidatePaths = [
-    xrayExecPath,
-    path.join(__dirname, '../../bin/xray'),
-    path.join(__dirname, '../bin/xray'),
-    '/opt/nyx/backend/bin/xray',
-    '/usr/local/bin/xray',
-    '/usr/bin/xray'
-  ].filter(Boolean) as string[];
-
-  for (const binPath of candidatePaths) {
-    if (fs.existsSync(binPath)) {
-      try {
-        const output = require('child_process').execSync(`"${binPath}" x25519`).toString();
-        const privMatch = output.match(/Private key:\s*([^\s]+)/i);
-        const pubMatch = output.match(/Public key:\s*([^\s]+)/i);
-        if (privMatch && pubMatch) {
-          return { privateKey: privMatch[1].trim(), publicKey: pubMatch[1].trim() };
-        }
-      } catch (e) {
-        // Continue fallback
-      }
-    }
-  }
-
-  // Fallback using Node.js crypto native x25519 keypair generation
-  try {
-    const crypto = require('crypto');
-    const { privateKey, publicKey } = crypto.generateKeyPairSync('x25519');
-    const privDer = privateKey.export({ type: 'pkcs8', format: 'der' });
-    const pubDer = publicKey.export({ type: 'spki', format: 'der' });
-    const privRaw = privDer.subarray(privDer.length - 32);
-    const pubRaw = pubDer.subarray(pubDer.length - 32);
-    return {
-      privateKey: privRaw.toString('base64url'),
-      publicKey: pubRaw.toString('base64url')
-    };
-  } catch (e) {
-    const crypto = require('crypto');
-    return {
-      privateKey: crypto.randomBytes(32).toString('base64url'),
-      publicKey: crypto.randomBytes(32).toString('base64url')
-    };
-  }
+  const { privateKey, publicKey } = generateKeyPairSync('x25519');
+  return {
+    privateKey: privateKey.export({ format: 'jwk' }).d!,
+    publicKey: publicKey.export({ format: 'jwk' }).x!
+  };
 }
 
 // Self-signed certificate generator/provider for TLS inbounds to prevent Xray crash (missing certificates)
@@ -120,8 +81,12 @@ export function ensureTlsCertificate(domain: string = 'localhost'): { certPath: 
     fs.mkdirSync(binDir, { recursive: true });
   }
 
-  const certPath = path.join(binDir, 'nyx_tls.crt');
-  const keyPath = path.join(binDir, 'nyx_tls.key');
+  if (domain.length > 253 || !domain.split('.').every(label => /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/.test(label)))
+    throw new Error('Invalid TLS hostname.');
+  const domainDir = path.join(process.env.DATA_DIR || binDir, 'certs', 'local-' + createHash('sha256').update(domain).digest('hex'));
+  fs.mkdirSync(domainDir, { recursive: true, mode: 0o700 });
+  const certPath = path.join(domainDir, 'fullchain.pem');
+  const keyPath = path.join(domainDir, 'privkey.pem');
 
   if (fs.existsSync(certPath) && fs.existsSync(keyPath)) {
     return { certPath, keyPath };
@@ -130,7 +95,7 @@ export function ensureTlsCertificate(domain: string = 'localhost'): { certPath: 
   try {
     execFileSync('openssl', [
       'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
-      '-keyout', keyPath, '-out', certPath, '-days', '3650', '-subj', `/CN=${domain}`
+      '-keyout', keyPath, '-out', certPath, '-days', '3650', '-subj', `/CN=${domain}`, '-addext', `subjectAltName=DNS:${domain}`
     ], { stdio: 'ignore' });
     return { certPath, keyPath };
   } catch {
@@ -312,11 +277,18 @@ export function generateXrayJsonConfig(
       let resolvedCertPath = inbound.certPath;
       let resolvedKeyPath = inbound.keyPath;
 
-      if (!resolvedCertPath || !resolvedKeyPath || !fs.existsSync(resolvedCertPath) || !fs.existsSync(resolvedKeyPath)) {
+      if (!resolvedCertPath && !resolvedKeyPath) {
         const certFiles = ensureTlsCertificate(inbound.sni || inbound.customDomain || 'localhost');
         resolvedCertPath = certFiles.certPath;
         resolvedKeyPath = certFiles.keyPath;
       }
+
+      if (!resolvedCertPath || !resolvedKeyPath) throw new Error('Both TLS certificate and key paths are required.');
+      const cert = new X509Certificate(fs.readFileSync(resolvedCertPath));
+      if (!cert.checkPrivateKey(createPrivateKey(fs.readFileSync(resolvedKeyPath))) ||
+          !cert.checkHost(inbound.sni || inbound.customDomain || 'localhost') ||
+          Date.parse(cert.validTo) <= Date.now() || Date.parse(cert.validFrom) > Date.now())
+        throw new Error('TLS certificate validity, key or hostname mismatch for ' + inbound.remark);
 
       streamSettings.tlsSettings = {
         serverName: inbound.sni || '',
@@ -346,12 +318,12 @@ export function generateXrayJsonConfig(
     } else if (net === 'grpc') {
       streamSettings.grpcSettings = {
         serviceName: 'nyx-grpc',
-        multiMode: true
+        multiMode: false
       };
     }
 
     xrayInbounds.push({
-      listen: "0.0.0.0",
+      listen: inbound.port === 10001 ? "127.0.0.1" : "0.0.0.0",
       tag: `inbound-${inbound.id}`,
       port: inbound.port,
       protocol: proto,
@@ -364,51 +336,6 @@ export function generateXrayJsonConfig(
       }
     });
   }
-
-  // Always inject an internal WebSocket listener on 127.0.0.1:10001 for PaaS multiplexing (Railway/Render/Codespaces/Cloud reverse proxy)
-  const allClients: any[] = [];
-  const addedAll = new Set<string>();
-  for (const u of users) {
-    if (u.uuid && !addedAll.has(u.uuid)) {
-      allClients.push({ id: u.uuid, email: u.username });
-      addedAll.add(u.uuid);
-    }
-  }
-  for (const i of inbounds) {
-    if (i.uuid && !addedAll.has(i.uuid)) {
-      allClients.push({ id: i.uuid, email: i.remark || 'inbound' });
-      addedAll.add(i.uuid);
-    }
-  }
-  if (allClients.length === 0) {
-    allClients.push({ id: '11111111-2222-3333-4444-555555555555', email: 'default' });
-  }
-
-  // Remove any conflicting port 10001 from xrayInbounds if present
-  const filteredInbounds = xrayInbounds.filter(i => i.port !== 10001);
-
-  filteredInbounds.push({
-    listen: "127.0.0.1",
-    tag: "inbound-internal-ws-bridge",
-    port: 10001,
-    protocol: "vless",
-    settings: {
-      clients: allClients,
-      decryption: "none"
-    },
-    streamSettings: {
-      network: "ws",
-      security: "none",
-      wsSettings: {
-        path: "/nyx"
-      }
-    },
-    sniffing: {
-      enabled: true,
-      destOverride: ["http", "tls", "quic"],
-      routeOnly: true
-    }
-  });
 
   const outbounds: any[] = [
     {
@@ -528,7 +455,7 @@ export function generateXrayJsonConfig(
         statsOutboundDownlink: true
       }
     },
-    inbounds: filteredInbounds,
+    inbounds: xrayInbounds,
     outbounds,
     routing: {
       domainStrategy: "IPIfNonMatch",

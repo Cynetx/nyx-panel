@@ -1,5 +1,7 @@
 <template>
   <div class="space-y-6">
+    <p v-if="!stats" role="status">{{ currentLang === 'fa' ? 'در انتظار پاسخ پنل…' : 'Waiting for panel metrics…' }}</p>
+    <template v-if="stats">
     <!-- Top Banner & Server Health Overview -->
     <div class="glass-panel rounded-3xl p-5 sm:p-6 relative overflow-hidden border border-white/[0.08] bg-gradient-to-r from-amber-500/[0.03] via-white/[0.02] to-indigo-500/[0.03]">
       <div class="absolute -left-10 -bottom-10 w-48 h-48 bg-amber-500/10 rounded-full blur-3xl pointer-events-none"></div>
@@ -29,12 +31,12 @@
             <Cpu class="w-4 h-4 text-amber-400" />
             {{ t('cpuLoad') }}
           </span>
-          <span class="text-xs font-mono font-bold text-amber-300">{{ stats.systemHealth.cpuPercent }}%</span>
+          <span class="text-xs font-mono font-bold text-amber-300">{{ stats.systemHealth.cpuPercent === null ? '—' : stats.systemHealth.cpuPercent + '%' }}</span>
         </div>
         <div class="w-full bg-white/[0.06] rounded-full h-1.5 mt-3 overflow-hidden">
           <div 
             class="bg-gradient-to-r from-amber-400 to-amber-500 h-1.5 rounded-full transition-all duration-500" 
-            :style="{ width: stats.systemHealth.cpuPercent + '%' }"
+            :style="{ width: (stats.systemHealth.cpuPercent ?? 0) + '%' }"
           ></div>
         </div>
       </div>
@@ -50,7 +52,6 @@
         </div>
         <div class="flex items-center justify-between mt-2.5">
           <span class="text-xs font-mono text-gray-400" dir="ltr">{{ stats.systemHealth.ramUsageGb }}</span>
-          <span class="text-[10px] text-emerald-400 font-semibold bg-emerald-500/10 px-2 py-0.5 rounded-md border border-emerald-500/20">{{ t('stable') }}</span>
         </div>
       </div>
 
@@ -59,14 +60,11 @@
         <div class="flex items-center justify-between">
           <span class="text-xs text-gray-400 font-medium flex items-center gap-1.5">
             <Activity class="w-4 h-4 text-emerald-400" />
-            {{ t('networkPing') }}
+            {{ currentLang === 'fa' ? 'زمان پاسخ API پنل' : 'Panel API response time' }}
           </span>
-          <span class="text-xs font-mono font-extrabold text-emerald-400" dir="ltr">{{ stats.systemHealth.pingMs }} ms</span>
+          <span class="text-xs font-mono font-extrabold text-emerald-400" dir="ltr">{{ responseMs === null ? '—' : responseMs + ' ms' }}</span>
         </div>
-        <div class="flex items-center justify-between mt-2.5 text-xs">
-          <span class="text-gray-400">{{ t('instantSpeed') }}:</span>
-          <span class="font-mono text-amber-300 font-bold" dir="ltr">{{ stats.systemHealth.networkSpeedMb }} MB/s</span>
-        </div>
+
       </div>
 
       <!-- Server Uptime -->
@@ -79,8 +77,8 @@
           <span class="text-xs font-bold text-amber-300">{{ stats.systemHealth.uptimeText }}</span>
         </div>
         <div class="flex items-center justify-between mt-2.5 text-xs">
-          <span class="text-gray-400">{{ t('networkStability') }}:</span>
-          <span class="font-bold text-emerald-400" dir="ltr">{{ stats.systemHealth.bypassEfficiency }}</span>
+          <span class="text-gray-400">Xray:</span>
+          <span :class="['font-bold', stats.systemHealth.xrayStatus === 'Running' ? 'text-emerald-400' : 'text-rose-400']" :title="stats.systemHealth.xrayError" dir="ltr">{{ stats.systemHealth.xrayStatus }}</span>
         </div>
       </div>
     </div>
@@ -128,189 +126,7 @@
       </div>
     </div>
 
-    <!-- Detailed Protocols Status Matrix -->
-    <div class="grid grid-cols-1 lg:grid-cols-3 gap-5 sm:gap-6">
-      <div class="glass-panel p-5 sm:p-6 rounded-3xl lg:col-span-2 space-y-4 border border-white/[0.08]">
-        <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-white/[0.06] pb-3.5">
-          <div>
-            <h3 class="text-base sm:text-lg font-extrabold text-white flex items-center gap-2">
-              <ShieldAlert class="w-5 h-5 text-amber-400" />
-              <span>{{ t('protoMatrixTitle') }}</span>
-            </h3>
-            <p class="text-xs text-gray-400 mt-0.5">{{ t('protoMatrixSub') }}</p>
-          </div>
-          <span class="text-xs text-emerald-300 font-bold font-mono bg-emerald-500/10 border border-emerald-500/20 px-3 py-1 rounded-full shrink-0">
-            Xray Core: {{ stats.systemHealth.xrayStatus }}
-          </span>
-        </div>
-
-        <div class="space-y-3.5 pt-1">
-          <!-- VLESS REALITY Protocol -->
-          <div class="p-4 rounded-2xl bg-white/[0.03] border border-white/[0.06] hover:border-amber-400/25 transition-all space-y-2">
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2.5">
-                <span class="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                <h4 class="text-xs sm:text-sm font-bold text-white flex flex-wrap items-center gap-2">
-                  <span>VLESS + REALITY (X25519)</span>
-                  <span class="text-[10px] bg-emerald-500/15 text-emerald-300 border border-emerald-500/25 px-2 py-0.5 rounded-md">{{ t('mainProtocol') }}</span>
-                </h4>
-              </div>
-              <span class="px-2.5 py-0.5 text-xs rounded-full bg-emerald-500/10 text-emerald-300 font-bold border border-emerald-500/20">
-                {{ t('activeStatus') }}
-              </span>
-            </div>
-            <p class="text-xs text-gray-300 leading-relaxed pr-5">
-              {{ t('vlessRealityDesc') }}
-            </p>
-            <div class="flex flex-wrap items-center gap-3 sm:gap-4 text-[11px] text-gray-400 pr-5 pt-1.5 border-t border-white/[0.04]">
-              <span>⚡ {{ t('avgLatency') }}: <strong class="text-amber-300 font-mono" dir="ltr">16 ms</strong></span>
-              <span>🔒 {{ t('sslStatus') }}: <strong class="text-emerald-400">{{ t('domainlessReality') }}</strong></span>
-              <span>📱 {{ t('operatorSupport') }}: <strong class="text-gray-200">{{ t('allOperators') }}</strong></span>
-            </div>
-          </div>
-
-          <!-- Packet Fragment Engine -->
-          <div class="p-4 rounded-2xl bg-white/[0.03] border border-white/[0.06] hover:border-amber-400/25 transition-all space-y-2">
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2.5">
-                <span class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
-                <h4 class="text-xs sm:text-sm font-bold text-white flex flex-wrap items-center gap-2">
-                  <span>Xray Packet Fragment</span>
-                  <span class="text-[10px] bg-amber-400/15 text-amber-300 border border-amber-400/25 px-2 py-0.5 rounded-md">Fragment</span>
-                </h4>
-              </div>
-              <span class="px-2.5 py-0.5 text-xs rounded-full bg-amber-400/10 text-amber-300 font-bold border border-amber-400/20">
-                100-200 Bytes
-              </span>
-            </div>
-            <p class="text-xs text-gray-300 leading-relaxed pr-5">
-              {{ t('fragmentDesc') }}
-            </p>
-            <div class="flex flex-wrap items-center gap-3 sm:gap-4 text-[11px] text-gray-400 pr-5 pt-1.5 border-t border-white/[0.04]">
-              <span>🎯 {{ t('packetSize') }}: <strong class="text-amber-300 font-mono" dir="ltr">100-200 Bytes</strong></span>
-              <span>📊 {{ t('deliveryRate') }}: <strong class="text-emerald-400 font-mono">99.9%</strong></span>
-              <span>🛡️ {{ t('dpiBypass') }}: <strong class="text-amber-300">{{ t('activeStatus') }}</strong></span>
-            </div>
-          </div>
-
-          <!-- Gost v3 Intranet Tunnel -->
-          <div class="p-4 rounded-2xl bg-white/[0.03] border border-white/[0.06] hover:border-indigo-400/25 transition-all space-y-2">
-            <div class="flex items-center justify-between">
-              <div class="flex items-center gap-2.5">
-                <span class="w-2.5 h-2.5 rounded-full bg-indigo-400"></span>
-                <h4 class="text-xs sm:text-sm font-bold text-white flex flex-wrap items-center gap-2">
-                  <span>Gost v3 Intranet Tunnel</span>
-                  <span class="text-[10px] bg-indigo-400/15 text-indigo-300 border border-indigo-400/25 px-2 py-0.5 rounded-md">{{ t('dedicatedTunnel') }}</span>
-                </h4>
-              </div>
-              <span class="px-2.5 py-0.5 text-xs rounded-full bg-indigo-400/10 text-indigo-300 font-bold border border-indigo-400/20">
-                {{ t('readyBypass') }}
-              </span>
-            </div>
-            <p class="text-xs text-gray-300 leading-relaxed pr-5">
-              {{ t('gostTunnelDesc') }}
-            </p>
-            <div class="flex flex-wrap items-center gap-3 sm:gap-4 text-[11px] text-gray-400 pr-5 pt-1.5 border-t border-white/[0.04]">
-              <span>🔗 {{ t('tunnelTypeLabel') }}: <strong class="text-indigo-300 font-mono">WebSocket TLS</strong></span>
-              <span>📡 {{ t('nodeLinkStatus') }}: <strong class="text-emerald-400">{{ t('readyEstablished') }}</strong></span>
-            </div>
-          </div>
-        </div>
-      </div>
-
-      <!-- SMART OPERATOR RECOMMENDATIONS & ISP MATRIX -->
-      <div class="space-y-5 sm:space-y-6">
-        <div class="glass-panel p-5 sm:p-6 rounded-3xl space-y-4 border border-white/[0.08]">
-          <div class="flex items-center justify-between border-b border-white/[0.06] pb-3">
-            <h3 class="text-base sm:text-lg font-extrabold text-white flex items-center gap-2">
-              <Zap class="w-5 h-5 text-amber-400" />
-              <span>{{ t('ispMatrixTitle') }}</span>
-            </h3>
-            <span class="text-[11px] text-gray-400 font-mono">ISP Matrix</span>
-          </div>
-
-          <div class="space-y-3 text-xs">
-            <!-- MCI Operator Recommendation Card -->
-            <div class="p-3.5 sm:p-4 rounded-2xl bg-white/[0.03] border border-white/[0.06] space-y-2">
-              <div class="flex items-center justify-between">
-                <span class="font-bold text-amber-300 flex items-center gap-1.5 text-xs sm:text-sm">
-                  📱 {{ t('mciNetwork') }}
-                </span>
-                <span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-medium">
-                  99.5% {{ t('stable') }}
-                </span>
-              </div>
-              <p class="text-gray-300 leading-relaxed text-xs">
-                {{ t('optimalSetup') }}: <strong class="text-white font-medium">VLESS-REALITY + Fragment</strong> Port 443.
-              </p>
-              <div class="p-2 rounded-xl bg-black/30 border border-white/[0.06] font-mono text-[11px] text-gray-300 flex items-center justify-between" dir="ltr">
-                <span>Fragment: 100-200, interval: 10-20</span>
-                <button @click="copyText('length: 100-200, interval: 10-20', t('copied'))" class="text-amber-400 hover:underline text-[10px]">{{ t('copy') }}</button>
-              </div>
-              <p class="text-[11px] text-gray-400">{{ t('suggestedSni') }}: <code class="text-amber-300">archive.ubuntu.com</code> / <code class="text-amber-300">pypi.org</code></p>
-            </div>
-
-            <!-- Irancell Operator Recommendation Card -->
-            <div class="p-3.5 sm:p-4 rounded-2xl bg-white/[0.03] border border-white/[0.06] space-y-2">
-              <div class="flex items-center justify-between">
-                <span class="font-bold text-rose-300 flex items-center gap-1.5 text-xs sm:text-sm">
-                  📡 {{ t('irancellNetwork') }}
-                </span>
-                <span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-medium">
-                  99.2% {{ t('stable') }}
-                </span>
-              </div>
-              <p class="text-gray-300 leading-relaxed text-xs">
-                {{ t('optimalSetup') }}: <strong class="text-white font-medium">REALITY (Chrome Fingerprint)</strong> / gRPC.
-              </p>
-              <div class="p-2 rounded-xl bg-black/30 border border-white/[0.06] font-mono text-[11px] text-gray-300 flex items-center justify-between" dir="ltr">
-                <span>Fingerprint: chrome, Port: 443</span>
-                <button @click="copyText('ebanking.banksepah.ir', t('copied'))" class="text-rose-400 hover:underline text-[10px]">{{ t('copy') }} SNI</button>
-              </div>
-              <p class="text-[11px] text-gray-400">{{ t('suggestedSni') }}: <code class="text-rose-300">ebanking.banksepah.ir</code> / <code class="text-rose-300">bmi.ir</code></p>
-            </div>
-
-            <!-- Fixed Broadband ADSL / RightTel Card -->
-            <div class="p-3.5 sm:p-4 rounded-2xl bg-white/[0.03] border border-white/[0.06] space-y-2">
-              <div class="flex items-center justify-between">
-                <span class="font-bold text-gray-200 flex items-center gap-1.5 text-xs sm:text-sm">
-                  🌐 {{ t('adslFiberNetwork') }}
-                </span>
-                <span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/10 text-emerald-300 border border-emerald-500/20 font-medium">
-                  {{ t('statusOnline') }}
-                </span>
-              </div>
-              <p class="text-gray-300 leading-relaxed text-xs">
-                {{ t('optimalSetup') }}: <strong class="text-white font-medium">VLESS REALITY TCP</strong> (Port 8443 / 443).
-              </p>
-            </div>
-          </div>
-        </div>
-
-        <!-- Live Activity Ticker -->
-        <div class="glass-panel p-4 sm:p-5 rounded-3xl space-y-3 border border-white/[0.08] text-xs">
-          <h4 class="font-bold text-white flex items-center gap-2">
-            <Terminal class="w-4 h-4 text-amber-400" />
-            {{ t('liveActivityFeed') }}
-          </h4>
-          <div class="space-y-2 font-mono text-[11px]">
-            <div class="flex items-center justify-between text-gray-400 bg-white/[0.03] p-2 rounded-xl border border-white/[0.04]">
-              <span>{{ t('autoTrafficSync') }}</span>
-              <span class="text-emerald-400 font-bold">{{ t('successText') }}</span>
-            </div>
-            <div class="flex items-center justify-between text-gray-400 bg-white/[0.03] p-2 rounded-xl border border-white/[0.04]">
-              <span>{{ t('realityKeypair') }}</span>
-              <span class="text-amber-300 font-bold">{{ t('generatedText') }}</span>
-            </div>
-            <div class="flex items-center justify-between text-gray-400 bg-white/[0.03] p-2 rounded-xl border border-white/[0.04]">
-              <span>{{ t('botConnectionStatus') }}</span>
-              <span class="text-emerald-400 font-bold">{{ t('activeStatus') }}</span>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
+    </template>
     <!-- ⚛️ Quantum MultiPath Engine — Full Real-Time Network Health Dashboard -->
     <div class="glass-panel rounded-3xl p-4 sm:p-6 border border-white/[0.08] relative overflow-hidden bg-gradient-to-br from-amber-500/[0.02] via-transparent to-indigo-500/[0.02]">
       <!-- Animated background glow -->
@@ -453,30 +269,14 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted } from 'vue';
 import axios from 'axios';
-import { Users, CheckCircle, Activity, Server, ShieldAlert, Zap, Cpu, HardDrive, Clock, Terminal } from 'lucide-vue-next';
-import { copyToClipboard } from '../utils/clipboard';
+import { Users, CheckCircle, Activity, Server, Cpu, HardDrive, Clock } from 'lucide-vue-next';
 import { t, currentLang } from '../i18n';
 
 // ── Dashboard Stats ────────────────────────────────────────────────────
 
-const stats = ref({
-  totalUsers: 0,
-  activeUsers: 0,
-  totalNodes: 0,
-  totalInbounds: 0,
-  totalTransferredGb: '0.00',
-  serverIp: '127.0.0.1',
-  systemHealth: {
-    cpuPercent: 12,
-    ramUsageGb: '1.2 / 8.0 GB',
-    ramPercent: 15,
-    uptimeText: currentLang.value === 'fa' ? 'آنلاین' : 'Online',
-    xrayStatus: currentLang.value === 'fa' ? 'فعال و آنلاین (ONLINE 🟢)' : 'Active & Online (ONLINE 🟢)',
-    pingMs: 18,
-    networkSpeedMb: '5.2',
-    bypassEfficiency: currentLang.value === 'fa' ? '۹۹.۸٪ باثبات' : '99.8% Stable'
-  }
-});
+const responseMs = ref<number | null>(null);
+const stats = ref<{ totalUsers: number; activeUsers: number; totalNodes: number; totalTransferredGb: string; serverIp: string;
+  systemHealth: { cpuPercent: number | null; ramPercent: number; ramUsageGb: string; uptimeText: string; xrayStatus: string; xrayError?: string } } | null>(null);
 
 // ── Quantum MultiPath Engine State ─────────────────────────────────────
 
@@ -526,17 +326,16 @@ let multiPathTimer: any = null;
 
 async function fetchStats() {
   try {
+    const start = performance.now();
     const res = await axios.get('/api/stats/dashboard');
+    responseMs.value = Math.round(performance.now() - start);
     stats.value = res.data;
   } catch (err) {
-    console.error('Failed to load stats:', err);
+    stats.value = null;
+    responseMs.value = null;
   }
 }
 
-function copyText(text: string, msg: string) {
-  copyToClipboard(text);
-  alert(msg);
-}
 
 onMounted(() => {
   fetchStats();

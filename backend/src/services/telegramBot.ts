@@ -1,29 +1,30 @@
-import TelegramBot from 'node-telegram-bot-api';
+import { Bot, InputFile } from 'node-telegram-bot-api';
 import { PrismaClient } from '@prisma/client';
 import tls from 'tls';
 import crypto from 'crypto';
 import { generateX25519Keypair } from '../xray/configGenerator';
-import { SubscriptionService } from './subscriptionService';
+import { hasRemainingAccess, SubscriptionService } from './subscriptionService';
 import { TunnelManager } from './tunnelManager';
 import { autoFailoverService } from './autoFailoverService';
 import { WarpService } from './warpService';
 import { BackupService } from './backupService';
 import fs from 'fs';
+import { pipeline } from 'stream/promises';
 import path from 'path';
 
 const prisma = new PrismaClient();
-let currentBotInstance: TelegramBot | null = null;
-const adminChatIds = new Set<number>();
+let currentBotInstance: Bot | null = null;
+
 
 // Conversation state machine for interactive admin wizards
-const userStates: Record<number, { step: string; data: any }> = {};
+
 
 export function sendAdminNotification(message: string): Promise<boolean> {
   return new Promise((resolve) => {
     if (!currentBotInstance) return resolve(false);
     const dbAdminChatId = process.env.ADMIN_CHAT_ID;
     if (dbAdminChatId) {
-      currentBotInstance.sendMessage(dbAdminChatId, message, { parse_mode: 'HTML' })
+      currentBotInstance.api.sendMessage({ chat_id: dbAdminChatId, text: message, parse_mode: 'HTML' })
         .then(() => resolve(true))
         .catch(() => resolve(false));
     } else {
@@ -37,7 +38,7 @@ export function sendAdminDocument(filePath: string, filename: string, caption?: 
     if (!currentBotInstance) return resolve(false);
     const dbAdminChatId = process.env.ADMIN_CHAT_ID;
     if (dbAdminChatId) {
-      currentBotInstance.sendDocument(dbAdminChatId, filePath, { caption, parse_mode: 'HTML' }, { filename })
+      currentBotInstance.api.sendDocument({ chat_id: dbAdminChatId, document: new InputFile(fs.readFileSync(filePath), { filename }), caption, parse_mode: 'HTML' })
         .then(() => resolve(true))
         .catch((err) => {
           console.error('[Telegram Bot] Error sending document:', err);
@@ -53,7 +54,7 @@ export function stopTelegramBot() {
   if (currentBotInstance) {
     try {
       console.log('[Telegram Bot] Stopping previous Telegram bot polling instance...');
-      currentBotInstance.stopPolling();
+      currentBotInstance.stop();
     } catch (e) {
       console.warn('[Telegram Bot] Warning stopping polling:', e);
     }
@@ -65,7 +66,8 @@ export function initTelegramBot(
   token: string,
   domainOrIp: string,
   reloadXrayCallback?: () => Promise<void>,
-  configuredAdminChatId?: string
+  configuredAdminChatId?: string,
+  subscriptionBase?: () => string
 ) {
   stopTelegramBot();
 
@@ -75,8 +77,18 @@ export function initTelegramBot(
   }
 
   const PANEL_PORT = process.env.PORT || '3080';
-  const ADMIN_PASS = process.env.ADMIN_PASS || 'nyx2026!';
-  const bot = new TelegramBot(token, { polling: true });
+  const baseUrl = () => subscriptionBase?.() || process.env.SUBSCRIPTION_URL?.replace(/\/+$/, '') || `http://${domainOrIp}:${PANEL_PORT}`;
+  const ADMIN_PASS = process.env.ADMIN_PASS;
+  const adminChatIds = new Map<number, number>();
+  const userStates: Record<number, { step: string; data: any }> = {};
+  const linkedUsers = new Map<number, string>();
+  const failedLogins = new Map<number, number>();
+  const bot = new Bot(token);
+  function sendMessage(chatId: number, text: string, options: Omit<Parameters<Bot['api']['sendMessage']>[0], 'chat_id' | 'text'> = {}) {
+    return bot.api.sendMessage({ chat_id: chatId, text, ...options }).then(() => {}).catch(() => {
+      console.warn('[Telegram Bot] Could not deliver a reply.');
+    });
+  }
   currentBotInstance = bot;
   console.log('[Telegram Bot] 🚀 Nyx Complete Interactive Telegram Bot started successfully!');
 
@@ -84,7 +96,7 @@ export function initTelegramBot(
     if (configuredAdminChatId && configuredAdminChatId.trim() !== '' && chatId.toString() === configuredAdminChatId.trim()) {
       return true;
     }
-    return adminChatIds.has(chatId);
+    return (adminChatIds.get(chatId) || 0) > Date.now();
   };
 
   // --- Main Reply Keyboards ---
@@ -116,7 +128,9 @@ export function initTelegramBot(
   };
 
   // --- /start Handler ---
-  bot.onText(/\/start|\/help/, async (msg) => {
+  bot.hears(/^\/(start|help)(?:@\w+)?(?:\s|$)/, async ctx => {
+    const msg = ctx.message!;
+    if (msg.chat.type !== 'private' || msg.from?.id !== msg.chat.id) return;
     const chatId = msg.chat.id;
     delete userStates[chatId];
 
@@ -124,14 +138,17 @@ export function initTelegramBot(
 
 All web panel features (config creation, traffic monitoring, live SNI testing, backup/restore, tunnel scripts, and statistics) are accessible via the buttons below.`;
 
-    bot.sendMessage(chatId, welcomeText, {
+    sendMessage(chatId, welcomeText, {
       parse_mode: 'Markdown',
       reply_markup: getUserReplyKeyboard(chatId)
     });
   });
 
   // --- 1-Click Restore File Upload Listener ---
-  bot.on('document', async (msg) => {
+  bot.on('message', async (ctx, next) => {
+    const msg = ctx.message!;
+    if (!msg.document) return next();
+    if (msg.chat.type !== 'private' || msg.from?.id !== msg.chat.id) return;
     const chatId = msg.chat.id;
     if (!isAdmin(chatId)) return;
 
@@ -139,48 +156,55 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
     if (!doc || !doc.file_name) return;
 
     if (doc.file_name.endsWith('.db') || doc.file_name.endsWith('.nyx') || doc.file_name.includes('backup')) {
-      bot.sendMessage(chatId, '⏳ *در حال دانلود و بازگردانی (Restore) دیتابیس...*\nلطفاً چند ثانیه شکیبا باشید...', { parse_mode: 'Markdown' });
+      sendMessage(chatId, '⏳ *در حال دانلود و بازگردانی (Restore) دیتابیس...*\nلطفاً چند ثانیه شکیبا باشید...', { parse_mode: 'Markdown' });
       try {
-        const fileStream = bot.getFileStream(doc.file_id);
-        const backupDir = path.join(process.cwd(), 'backups');
+        const file = await bot.api.getFile({ file_id: doc.file_id });
+        if (!file.file_path) throw new Error('Telegram file unavailable.');
+        const download = await fetch('https://api.telegram.org/file/bot' + token + '/' + file.file_path, { signal: AbortSignal.timeout(60000) });
+        if (!download.ok || !download.body) throw new Error('Telegram download failed.');
+        const fileStream = download.body;
+        const backupDir = path.join(process.env.DATA_DIR || process.cwd(), 'backups');
         if (!fs.existsSync(backupDir)) {
           fs.mkdirSync(backupDir, { recursive: true });
         }
-        const tempPath = path.join(backupDir, `uploaded-${doc.file_name}`);
-        const writeStream = fs.createWriteStream(tempPath);
-        fileStream.pipe(writeStream);
-
-        writeStream.on('finish', async () => {
-          try {
-            const res = await BackupService.restoreBackup(prisma, tempPath, reloadXrayCallback || (async () => {}));
-            const msgText = `✅ *بازگردانی دیتابیس با موفقیت انجام شد! (Restore Complete)*\n\n` +
-              `👥 *کاربران بازگردانی‌شده:* ${res.userCount}\n` +
-              `🌐 *اینباندهای بازگردانی‌شده:* ${res.inboundCount}\n` +
-              `🚀 هسته Xray مجدداً ریلود و تمام اتصالات زنده شدند.`;
-            bot.sendMessage(chatId, msgText, { parse_mode: 'Markdown' });
-          } catch (err: any) {
-            bot.sendMessage(chatId, `❌ *خطا در بازگردانی دیتابیس:* ${err.message}`, { parse_mode: 'Markdown' });
-          }
-        });
+        const tempPath = path.join(backupDir, 'uploaded-' + crypto.randomUUID() + '.db');
+        try {
+          await pipeline(fileStream, fs.createWriteStream(tempPath, { mode: 0o600, flags: 'wx' }));
+          const result = await BackupService.restoreBackup(prisma, tempPath, reloadXrayCallback || (async () => {}));
+          await sendMessage(chatId, `بازگردانی انجام شد. کاربران: ${result.userCount}، اینباندها: ${result.inboundCount}`);
+        } finally {
+          fs.rmSync(tempPath, { force: true });
+        }
       } catch (err: any) {
-        bot.sendMessage(chatId, `❌ خطا در دریافت فایل از تلگرام: ${err.message}`);
+        sendMessage(chatId, `❌ خطا در دریافت فایل از تلگرام: ${err.message}`);
       }
     }
   });
 
   // --- Main Message Listener ---
-  bot.on('message', async (msg) => {
+  bot.on('message', async ctx => {
+    const msg = ctx.message!;
+    if (msg.chat.type !== 'private' || msg.from?.id !== msg.chat.id) return;
     const chatId = msg.chat.id;
     const text = msg.text?.trim() || '';
 
     if (text.startsWith('/login') || text.startsWith('/start')) return;
 
+    if (text.startsWith('/link ')) {
+      const uuid = text.slice(6).trim();
+      const account = await prisma.user.findUnique({ where: { uuid } });
+      if (!account || account.status !== 'ACTIVE' || !hasRemainingAccess(account))
+        return sendMessage(chatId, 'اشتراک معتبر پیدا نشد.');
+      linkedUsers.set(chatId, uuid);
+      return sendMessage(chatId, 'اشتراک برای این نشست متصل شد.');
+    }
+
     // Public Commands
     if (text === '📊 My Account Usage' || text === '📊 وضعیت حساب من') {
-      return handleUserUsage(chatId, msg.from?.username);
+      return handleUserUsage(chatId);
     }
     if (text === '🔑 Get My Subscription' || text === '🔑 دریافت اشتراک من') {
-      return handleUserSub(chatId, msg.from?.username);
+      return handleUserSub(chatId);
     }
     if (text === '❓ Help & Support' || text === '❓ راهنما و پشتیبانی') {
       return handleSupport(chatId);
@@ -188,14 +212,14 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
     if (text === '🔑 Admin Login' || text === '🔑 ورود ادمین') {
       delete userStates[chatId];
       userStates[chatId] = { step: 'WAIT_ADMIN_PASS', data: {} };
-      return bot.sendMessage(chatId, '🔒 *Please enter the Admin Panel Password:*', { parse_mode: 'Markdown' });
+      return sendMessage(chatId, '🔒 *Please enter the Admin Panel Password:*', { parse_mode: 'Markdown' });
     }
 
     // Admin Logout
     if (text === '🚪 Admin Logout' || text === '🚪 خروج ادمین') {
       adminChatIds.delete(chatId);
       delete userStates[chatId];
-      return bot.sendMessage(chatId, '🚪 You have logged out of Admin mode.', {
+      return sendMessage(chatId, '🚪 You have logged out of Admin mode.', {
         reply_markup: getUserReplyKeyboard(chatId)
       });
     }
@@ -219,16 +243,18 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
     if (state) {
       // 1. Admin Pass Login State
       if (state.step === 'WAIT_ADMIN_PASS') {
-        if (text === ADMIN_PASS) {
-          adminChatIds.add(chatId);
+        if ((failedLogins.get(chatId) || 0) > Date.now()) return;
+        failedLogins.set(chatId, Date.now() + 10000);
+        if (ADMIN_PASS && text === ADMIN_PASS && (!configuredAdminChatId || chatId.toString() === configuredAdminChatId)) {
+          adminChatIds.set(chatId, Date.now() + 12 * 3600000);
           delete userStates[chatId];
-          return bot.sendMessage(chatId, '✅ *Welcome Admin!*\nAdmin Panel keyboard layout activated:', {
+          return sendMessage(chatId, '✅ *Welcome Admin!*\nAdmin Panel keyboard layout activated:', {
             parse_mode: 'Markdown',
             reply_markup: getUserReplyKeyboard(chatId)
           });
         } else {
           delete userStates[chatId];
-          return bot.sendMessage(chatId, '❌ کلمه عبور اشتباه است.', {
+          return sendMessage(chatId, '❌ کلمه عبور اشتباه است.', {
             reply_markup: getUserReplyKeyboard(chatId)
           });
         }
@@ -237,7 +263,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       // 2. Inbound Wizard: Remark Input
       if (state.step === 'WAIT_INBOUND_REMARK' && isAdmin(chatId)) {
         const remark = text.trim();
-        if (!remark) return bot.sendMessage(chatId, '❌ نام کانفیگ معتبر نیست. دوباره تایپ کنید:');
+        if (!remark) return sendMessage(chatId, '❌ نام کانفیگ معتبر نیست. دوباره تایپ کنید:');
 
         state.data.remark = remark;
         state.step = 'WAIT_INBOUND_PORT';
@@ -260,7 +286,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
           }
         };
 
-        return bot.sendMessage(chatId, `📝 نام کانفیگ: *${remark}*\n\n👇 پورت ورود اینباند را انتخاب یا تایپ کنید:`, {
+        return sendMessage(chatId, `📝 نام کانفیگ: *${remark}*\n\n👇 پورت ورود اینباند را انتخاب یا تایپ کنید:`, {
           parse_mode: 'Markdown',
           ...opts
         });
@@ -270,7 +296,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       if (state.step === 'WAIT_INBOUND_PORT' && isAdmin(chatId)) {
         const port = parseInt(text, 10);
         if (isNaN(port) || port < 1 || port > 65535) {
-          return bot.sendMessage(chatId, '❌ پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد. دوباره تایپ یا از دکمه‌های بالا استفاده کنید:');
+          return sendMessage(chatId, '❌ پورت باید عددی بین ۱ تا ۶۵۵۳۵ باشد. دوباره تایپ یا از دکمه‌های بالا استفاده کنید:');
         }
         state.data.port = port;
         return proceedToSecurityStep(chatId);
@@ -287,7 +313,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       if (state.step === 'WAIT_TUNNEL_IRAN_IP' && isAdmin(chatId)) {
         state.data.iranIp = text.trim();
         state.step = 'WAIT_TUNNEL_KHAREJ_IP';
-        return bot.sendMessage(chatId, `🌐 آیپی سرور ایران: *${state.data.iranIp}*\n\n👇 آیپی سرور خارج را وارد کنید (پیش‌فرض: \`${domainOrIp}\`):`, {
+        return sendMessage(chatId, `🌐 آیپی سرور ایران: *${state.data.iranIp}*\n\n👇 آیپی سرور خارج را وارد کنید (پیش‌فرض: \`${domainOrIp}\`):`, {
           parse_mode: 'Markdown',
           reply_markup: {
             inline_keyboard: [
@@ -306,27 +332,28 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
   });
 
   // --- Inline Keyboard Callback Queries ---
-  bot.on('callback_query', async (query) => {
+  bot.on('callback_query', async ctx => {
+    const query = ctx.callbackQuery!;
     const chatId = query.message?.chat.id;
-    if (!chatId) return;
+    if (!chatId || query.message?.chat.type !== 'private' || query.from.id !== chatId) return;
     const data = query.data || '';
 
-    bot.answerCallbackQuery(query.id);
+    await bot.api.answerCallbackQuery({ callback_query_id: query.id });
 
     // --- Cloudflare WARP Callbacks ---
     if (data.startsWith('toggle_warp:') && isAdmin(chatId)) {
       const targetState = data.split('toggle_warp:')[1] === 'true';
       await WarpService.updateWarpStatus(prisma, targetState, 'ALL');
       if (reloadXrayCallback) await reloadXrayCallback();
-      bot.sendMessage(chatId, `✅ وضعیت Cloudflare WARP به *${targetState ? 'فعال (ترافیک کلی)' : 'غیرفعال'}* تغییر یافت و هسته Xray ریلود شد.`, { parse_mode: 'Markdown' });
+      sendMessage(chatId, `✅ وضعیت Cloudflare WARP به *${targetState ? 'فعال (ترافیک کلی)' : 'غیرفعال'}* تغییر یافت و هسته Xray ریلود شد.`, { parse_mode: 'Markdown' });
       return handleWarpControl(chatId);
     }
 
     if (data === 'register_warp' && isAdmin(chatId)) {
-      bot.sendMessage(chatId, '⏳ در حال دریافت و ثبت کلید جدید از کلودفلر WARP...');
+      sendMessage(chatId, '⏳ در حال دریافت و ثبت کلید جدید از کلودفلر WARP...');
       await WarpService.registerWarpAccount(prisma);
       if (reloadXrayCallback) await reloadXrayCallback();
-      bot.sendMessage(chatId, '✅ ثبت‌نام مجدد اکانت Cloudflare WARP با موفقیت انجام شد!');
+      sendMessage(chatId, '✅ ثبت‌نام مجدد اکانت Cloudflare WARP با موفقیت انجام شد!');
       return handleWarpControl(chatId);
     }
 
@@ -352,7 +379,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       if (sniVal === 'CUSTOM') {
         if (userStates[chatId]) {
           userStates[chatId].step = 'WAIT_INBOUND_SNI_CUSTOM';
-          return bot.sendMessage(chatId, '✏️ لطفاً دامنه‌ی SNI اختصاصی مورد نظر خود را تایپ کنید (مثلاً `yahoo.com`):', { parse_mode: 'Markdown' });
+          return sendMessage(chatId, '✏️ لطفاً دامنه‌ی SNI اختصاصی مورد نظر خود را تایپ کنید (مثلاً `yahoo.com`):', { parse_mode: 'Markdown' });
         }
       } else {
         if (userStates[chatId]) {
@@ -392,7 +419,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       const inbound = await prisma.inbound.findUnique({ where: { id } });
       if (inbound) {
         const vlessLink = SubscriptionService.generateVlessLink(inbound as any, domainOrIp);
-        bot.sendMessage(chatId, `🔑 *لینک VLESS اینباند ${inbound.remark}:*\n\n\`${vlessLink}\``, { parse_mode: 'Markdown' });
+        sendMessage(chatId, `🔑 *لینک VLESS اینباند ${inbound.remark}:*\n\n\`${vlessLink}\``, { parse_mode: 'Markdown' });
       }
     }
 
@@ -402,8 +429,8 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       if (inbound) {
         const vlessLink = SubscriptionService.generateVlessLink(inbound as any, domainOrIp);
         const base64Sub = Buffer.from(vlessLink).toString('base64');
-        const subUrl = `http://${domainOrIp}:${PANEL_PORT}/api/sub/${inbound.uuid || inbound.id}`;
-        bot.sendMessage(chatId, `📋 *لینک سابسکریپشن Base64 اینباند ${inbound.remark}:*\n\n\`${subUrl}\`\n\n🔹 *کد Base64:*\n\`${base64Sub}\``, { parse_mode: 'Markdown' });
+        const subUrl = `${baseUrl()}/api/sub/${inbound.uuid || inbound.id}`;
+        sendMessage(chatId, `📋 *لینک سابسکریپشن Base64 اینباند ${inbound.remark}:*\n\n\`${subUrl}\`\n\n🔹 *کد Base64:*\n\`${base64Sub}\``, { parse_mode: 'Markdown' });
       }
     }
 
@@ -411,8 +438,8 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       const id = data.split('inbound_web_')[1];
       const inbound = await prisma.inbound.findUnique({ where: { id } });
       if (inbound) {
-        const webUrl = `http://${domainOrIp}:${PANEL_PORT}/subinfo/${inbound.uuid || inbound.id}`;
-        bot.sendMessage(chatId, `🌐 *صفحه اختصاصی مشاهده بارکد و حجم اینباند ${inbound.remark}:*\n${webUrl}`, { parse_mode: 'Markdown' });
+        const webUrl = `${baseUrl()}/subinfo/${inbound.uuid || inbound.id}`;
+        sendMessage(chatId, `🌐 *صفحه اختصاصی مشاهده بارکد و حجم اینباند ${inbound.remark}:*\n${webUrl}`, { parse_mode: 'Markdown' });
       }
     }
 
@@ -423,7 +450,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
         const newStatus = !inbound.enabled;
         await prisma.inbound.update({ where: { id }, data: { enabled: newStatus } });
         if (reloadXrayCallback) await reloadXrayCallback();
-        bot.sendMessage(chatId, `🔄 وضعیت اینباند *${inbound.remark}* به *${newStatus ? '🟢 فعال' : '🔴 غیرفعال'}* تغییر یافت.`, { parse_mode: 'Markdown' });
+        sendMessage(chatId, `🔄 وضعیت اینباند *${inbound.remark}* به *${newStatus ? '🟢 فعال' : '🔴 غیرفعال'}* تغییر یافت.`, { parse_mode: 'Markdown' });
       }
     }
 
@@ -432,9 +459,9 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       try {
         const deleted = await prisma.inbound.delete({ where: { id } });
         if (reloadXrayCallback) await reloadXrayCallback();
-        bot.sendMessage(chatId, `🗑 اینباند *${deleted.remark}* با موفقیت حذف گردید.`, { parse_mode: 'Markdown' });
+        sendMessage(chatId, `🗑 اینباند *${deleted.remark}* با موفقیت حذف گردید.`, { parse_mode: 'Markdown' });
       } catch (err) {
-        bot.sendMessage(chatId, '❌ خطا در حذف اینباند');
+        sendMessage(chatId, '❌ خطا در حذف اینباند');
       }
     }
 
@@ -459,9 +486,9 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       try {
         await prisma.user.delete({ where: { username } });
         if (reloadXrayCallback) await reloadXrayCallback();
-        bot.sendMessage(chatId, `✅ کاربر *${username}* با موفقیت حذف گردید.`, { parse_mode: 'Markdown' });
+        sendMessage(chatId, `✅ کاربر *${username}* با موفقیت حذف گردید.`, { parse_mode: 'Markdown' });
       } catch (err) {
-        bot.sendMessage(chatId, `❌ خطا در حذف کاربر`);
+        sendMessage(chatId, `❌ خطا در حذف کاربر`);
       }
     }
 
@@ -469,9 +496,9 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       const username = data.split('getsub_')[1];
       const u = await prisma.user.findFirst({ where: { username } });
       if (u) {
-        const subUrl = `http://${domainOrIp}:${PANEL_PORT}/api/sub/${u.uuid}`;
-        const infoWebUrl = `http://${domainOrIp}:${PANEL_PORT}/subinfo/${u.uuid}`;
-        bot.sendMessage(chatId, `🔑 *لینک سابسکریپشن کاربر ${u.username}:*\n\`${subUrl}\`\n\n🌐 *وب‌صفحه:* ${infoWebUrl}`, { parse_mode: 'Markdown' });
+        const subUrl = `${baseUrl()}/api/sub/${u.uuid}`;
+        const infoWebUrl = `${baseUrl()}/subinfo/${u.uuid}`;
+        sendMessage(chatId, `🔑 *لینک سابسکریپشن کاربر ${u.username}:*\n\`${subUrl}\`\n\n🌐 *وب‌صفحه:* ${infoWebUrl}`, { parse_mode: 'Markdown' });
       }
     }
   });
@@ -491,7 +518,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
         enableFragment: true
       }
     };
-    bot.sendMessage(chatId, '➕ *ساخت اینباند / کانفیگ جدید*\n\nلطفاً نام اختصاصی کانفیگ (مثلاً `cynet-vip`) را وارد کنید:', { parse_mode: 'Markdown' });
+    sendMessage(chatId, '➕ *ساخت اینباند / کانفیگ جدید*\n\nلطفاً نام اختصاصی کانفیگ (مثلاً `cynet-vip`) را وارد کنید:', { parse_mode: 'Markdown' });
   }
 
   function proceedToSecurityStep(chatId: number) {
@@ -509,7 +536,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
         ]
       }
     };
-    bot.sendMessage(chatId, '🔒 نوع رمزنگاری امنیتی (Security) را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
+    sendMessage(chatId, '🔒 نوع رمزنگاری امنیتی (Security) را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
   }
 
   function proceedToSniStep(chatId: number) {
@@ -531,7 +558,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
         ]
       }
     };
-    bot.sendMessage(chatId, '🌐 دامنه SNI جهت دور زدن قطعی اینترنت را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
+    sendMessage(chatId, '🌐 دامنه SNI جهت دور زدن قطعی اینترنت را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
   }
 
   function proceedToLimitStep(chatId: number) {
@@ -553,7 +580,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
         ]
       }
     };
-    bot.sendMessage(chatId, '📦 سقف حجم ترافیک مصرفی کانفیگ را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
+    sendMessage(chatId, '📦 سقف حجم ترافیک مصرفی کانفیگ را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
   }
 
   function proceedToExpireStep(chatId: number) {
@@ -572,7 +599,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
         ]
       }
     };
-    bot.sendMessage(chatId, '📅 مدت زمان اعتبار کانفیگ را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
+    sendMessage(chatId, '📅 مدت زمان اعتبار کانفیگ را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
   }
 
   function proceedToDevicesStep(chatId: number) {
@@ -591,7 +618,7 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
         ]
       }
     };
-    bot.sendMessage(chatId, '👨‍💻 محدودیت تعداد اتصالات همزمان (IP Limit) را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
+    sendMessage(chatId, '👨‍💻 محدودیت تعداد اتصالات همزمان (IP Limit) را انتخاب کنید:', { parse_mode: 'Markdown', ...opts });
   }
 
   async function finishInboundCreation(chatId: number) {
@@ -631,8 +658,8 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
       }
 
       const vlessLink = SubscriptionService.generateVlessLink(newInbound as any, domainOrIp);
-      const subUrl = `http://${domainOrIp}:${PANEL_PORT}/api/sub/${newInbound.uuid || newInbound.id}`;
-      const webUrl = `http://${domainOrIp}:${PANEL_PORT}/subinfo/${newInbound.uuid || newInbound.id}`;
+      const subUrl = `${baseUrl()}/api/sub/${newInbound.uuid || newInbound.id}`;
+      const webUrl = `${baseUrl()}/subinfo/${newInbound.uuid || newInbound.id}`;
 
       const text = `✅ *اینباند / کانفیگ جدید با موفقیت ساخته شد!*
 
@@ -652,10 +679,10 @@ All web panel features (config creation, traffic monitoring, live SNI testing, b
 🌐 *صفحه اختصاصی وب مشاهده مشخصات و بارکد:*
 ${webUrl}`;
 
-      bot.sendMessage(chatId, text, { parse_mode: 'Markdown' });
+      sendMessage(chatId, text, { parse_mode: 'Markdown' });
     } catch (err: any) {
       delete userStates[chatId];
-      bot.sendMessage(chatId, `❌ خطا در ایجاد اینباند: ${err.message}`);
+      sendMessage(chatId, `❌ خطا در ایجاد اینباند: ${err.message}`);
     }
   }
 
@@ -679,12 +706,12 @@ ${webUrl}`;
         ]
       }
     };
-    bot.sendMessage(chatId, '⚡ *تست آنلاین اتصال TLS و سلامت دامنه‌های SNI:*\n\nیک دامنه را انتخاب کنید تا زنده پینگ و اتصال TLS آن سنجیده شود:', { parse_mode: 'Markdown', ...opts });
+    sendMessage(chatId, '⚡ *تست آنلاین اتصال TLS و سلامت دامنه‌های SNI:*\n\nیک دامنه را انتخاب کنید تا زنده پینگ و اتصال TLS آن سنجیده شود:', { parse_mode: 'Markdown', ...opts });
   }
 
   function executeSniTest(chatId: number, domain: string) {
     const startTime = Date.now();
-    bot.sendMessage(chatId, `⏳ در حال تست اتصال TLS به دامنه \`${domain}\`...`, { parse_mode: 'Markdown' });
+    sendMessage(chatId, `⏳ در حال تست اتصال TLS به دامنه \`${domain}\`...`, { parse_mode: 'Markdown' });
 
     const socket = tls.connect({
       host: domain,
@@ -705,17 +732,17 @@ ${webUrl}`;
 📜 صادرکننده گواهی: *${issuer}*
 🟢 وضعیت: *آماده عبور از قطعی اینترنت*`;
 
-      bot.sendMessage(chatId, res, { parse_mode: 'Markdown' });
+      sendMessage(chatId, res, { parse_mode: 'Markdown' });
     });
 
     socket.on('error', (err) => {
       socket.destroy();
-      bot.sendMessage(chatId, `🔴 *تست اتصال با خطا مواجه شد!*\n\n🌐 دامنه: \`${domain}\`\n❌ خطا: \`${err.message}\`\n⚠️ احتمال مسدودی پکت TLS یا اختلال شدید روی اپراتور.`, { parse_mode: 'Markdown' });
+      sendMessage(chatId, `🔴 *تست اتصال با خطا مواجه شد!*\n\n🌐 دامنه: \`${domain}\`\n❌ خطا: \`${err.message}\`\n⚠️ احتمال مسدودی پکت TLS یا اختلال شدید روی اپراتور.`, { parse_mode: 'Markdown' });
     });
 
     socket.on('timeout', () => {
       socket.destroy();
-      bot.sendMessage(chatId, `⏱ *پاسخ‌دهی به پایان رسید (Timeout)*\n\n🌐 دامنه: \`${domain}\`\n⚠️ اتصال TLS در مهلت ۴ ثانیه‌ای پاسخ دریافت نکرد (احتمال اختلال شبکه).`, { parse_mode: 'Markdown' });
+      sendMessage(chatId, `⏱ *پاسخ‌دهی به پایان رسید (Timeout)*\n\n🌐 دامنه: \`${domain}\`\n⚠️ اتصال TLS در مهلت ۴ ثانیه‌ای پاسخ دریافت نکرد (احتمال اختلال شبکه).`, { parse_mode: 'Markdown' });
     });
   }
 
@@ -723,10 +750,10 @@ ${webUrl}`;
   function startTunnelWizard(chatId: number) {
     userStates[chatId] = {
       step: 'WAIT_TUNNEL_IRAN_IP',
-      data: { tunnelPort: 8443, targetInboundPort: 443, secret: 'NyxSecret123' }
+      data: { tunnelPort: 8443, targetInboundPort: 443, secret: crypto.randomBytes(24).toString('base64url') }
     };
 
-    bot.sendMessage(chatId, '🚀 *مولد اتوماتیک اسکریپت تونل‌زنی (ایران <-> خارج)*\n\nلطفاً آیپی سرور ایران خود را وارد کنید:', { parse_mode: 'Markdown' });
+    sendMessage(chatId, '🚀 *مولد اتوماتیک اسکریپت تونل‌زنی (ایران <-> خارج)*\n\nلطفاً آیپی سرور ایران خود را وارد کنید:', { parse_mode: 'Markdown' });
   }
 
   function generateAndSendTunnelScripts(chatId: number, data: any) {
@@ -736,7 +763,7 @@ ${webUrl}`;
         kharejIp: data.kharejIp || domainOrIp,
         tunnelPort: 8443,
         targetInboundPort: 443,
-        secret: 'NyxSecret123',
+        secret: crypto.randomBytes(24).toString('base64url'),
         tunnelType: 'GOST'
       };
 
@@ -745,11 +772,11 @@ ${webUrl}`;
 
       delete userStates[chatId];
 
-      bot.sendMessage(chatId, `🇮🇷 *اسکریپت نصب سرور ایران (کپی و اجرا در ترمینال ایران):*\n\n\`\`\`bash\n${iranScript}\n\`\`\``, { parse_mode: 'Markdown' });
-      bot.sendMessage(chatId, `🇩🇪 *اسکریپت نصب سرور خارج (کپی و اجرا در ترمینال خارج):*\n\n\`\`\`bash\n${kharejScript}\n\`\`\``, { parse_mode: 'Markdown' });
+      sendMessage(chatId, `🇮🇷 *اسکریپت نصب سرور ایران (کپی و اجرا در ترمینال ایران):*\n\n\`\`\`bash\n${iranScript}\n\`\`\``, { parse_mode: 'Markdown' });
+      sendMessage(chatId, `🇩🇪 *اسکریپت نصب سرور خارج (کپی و اجرا در ترمینال خارج):*\n\n\`\`\`bash\n${kharejScript}\n\`\`\``, { parse_mode: 'Markdown' });
     } catch (err: any) {
       delete userStates[chatId];
-      bot.sendMessage(chatId, `❌ خطا در ساخت اسکریپت تونل: ${err.message}`);
+      sendMessage(chatId, `❌ خطا در ساخت اسکریپت تونل: ${err.message}`);
     }
   }
 
@@ -757,10 +784,10 @@ ${webUrl}`;
   async function sendAdminInboundsList(chatId: number) {
     const inbounds = await prisma.inbound.findMany({ orderBy: { createdAt: 'desc' } });
     if (inbounds.length === 0) {
-      return bot.sendMessage(chatId, '🌐 هیچ اینباندی ثبت نشده است.');
+      return sendMessage(chatId, '🌐 هیچ اینباندی ثبت نشده است.');
     }
 
-    bot.sendMessage(chatId, `🌐 *لیست اینباندها و کانفیگ‌های Xray (${inbounds.length} مورد):*`, { parse_mode: 'Markdown' });
+    sendMessage(chatId, `🌐 *لیست اینباندها و کانفیگ‌های Xray (${inbounds.length} مورد):*`, { parse_mode: 'Markdown' });
 
     for (const i of inbounds) {
       const statusIcon = i.enabled ? '🟢' : '🔴';
@@ -785,9 +812,9 @@ ${webUrl}`;
 
       const msgText = `${statusIcon} *کانفیگ: ${i.remark}*
 🔌 پورت: \`${i.port}\` | پروتکل: \`${i.protocol.toUpperCase()}\` | رمزشود: \`${i.security.toUpperCase()}\`
-🌐 SNI: \`${i.sni}\` | مصرف: \`${usedGb} / ${limitText}\` | سقف دستگاه: *${i.maxDevices} کاربره*`;
+🌐 SNI: \`${i.sni}\` | مصرف: \`${usedGb} / ${limitText}\` | سقف ثبت‌شدهٔ دستگاه: *${i.maxDevices} کاربره*`;
 
-      await bot.sendMessage(chatId, msgText, { parse_mode: 'Markdown', ...opts });
+      await sendMessage(chatId, msgText, { parse_mode: 'Markdown', ...opts });
     }
   }
 
@@ -805,7 +832,7 @@ ${webUrl}`;
       text += `💡 *نکته:* تمام کانفیگ‌ها در حال حاضر روی سرور اصلی (\`${domainOrIp}\`) پردازش و تونل می‌شوند.`;
     }
 
-    bot.sendMessage(chatId, text, { parse_mode: 'Markdown' });
+    sendMessage(chatId, text, { parse_mode: 'Markdown' });
   }
 
   // --- Users List ---
@@ -816,7 +843,7 @@ ${webUrl}`;
     });
 
     if (users.length === 0) {
-      return bot.sendMessage(chatId, '👥 هیچ کاربری در جدول کاربران ثبت نشده است.');
+      return sendMessage(chatId, '👥 هیچ کاربری در جدول کاربران ثبت نشده است.');
     }
 
     for (const u of users) {
@@ -835,7 +862,7 @@ ${webUrl}`;
         }
       };
 
-      await bot.sendMessage(chatId, `${statusIcon} *کاربر: ${u.username}*\n▫️ مصرف: \`${usedGb} / ${limitGb}\` | وضعیت: *${u.status}*`, {
+      await sendMessage(chatId, `${statusIcon} *کاربر: ${u.username}*\n▫️ مصرف: \`${usedGb} / ${limitGb}\` | وضعیت: *${u.status}*`, {
         parse_mode: 'Markdown',
         ...opts
       });
@@ -843,14 +870,10 @@ ${webUrl}`;
   }
 
   // --- User Public Handlers ---
-  async function handleUserUsage(chatId: number, username?: string) {
-    if (!username) {
-      return bot.sendMessage(chatId, '❌ نام کاربری تلگرام شما تنظیم نشده است.');
-    }
-    const user = await prisma.user.findFirst({ where: { username } });
-    if (!user) {
-      return bot.sendMessage(chatId, `❌ کاربری با شناسه @${username} یافت نشد.`);
-    }
+  async function handleUserUsage(chatId: number) {
+    const uuid = linkedUsers.get(chatId);
+    const user = uuid ? await prisma.user.findUnique({ where: { uuid } }) : null;
+    if (!user) return sendMessage(chatId, 'ابتدا /link و سپس شناسهٔ خصوصی اشتراک خود را در همین چت بفرستید.');
 
     const usedGb = (Number(user.usedDataBytes) / (1024 * 1024 * 1024)).toFixed(2);
     const limitGb = user.dataLimitGb > 0 ? `${user.dataLimitGb} GB` : 'نامحدود';
@@ -859,7 +882,7 @@ ${webUrl}`;
       : 'نامحدود';
     const statusText = user.status === 'ACTIVE' ? '✅ فعال' : '❌ غیرفعال / منقضی';
     const expireText = user.expireDate ? new Date(user.expireDate).toLocaleDateString('fa-IR') : 'بدون محدودیت زمانی';
-    const infoWebUrl = `http://${domainOrIp}:${PANEL_PORT}/subinfo/${user.uuid}`;
+    const infoWebUrl = `${baseUrl()}/subinfo/${user.uuid}`;
 
     const info = `📊 *وضعیت حساب: ${user.username}*
 
@@ -871,25 +894,21 @@ ${webUrl}`;
 
 🌐 [مشاهده مشخصات کامل و بارکدها](${infoWebUrl})`;
 
-    bot.sendMessage(chatId, info, { parse_mode: 'Markdown' });
+    sendMessage(chatId, info, { parse_mode: 'Markdown' });
   }
 
-  async function handleUserSub(chatId: number, username?: string) {
-    if (!username) {
-      return bot.sendMessage(chatId, '❌ نام کاربری تلگرام شما تنظیم نشده است.');
-    }
-    const user = await prisma.user.findFirst({ where: { username } });
-    if (!user) {
-      return bot.sendMessage(chatId, `❌ کاربری با شناسه @${username} یافت نشد.`);
-    }
-    if (user.status !== 'ACTIVE') {
-      return bot.sendMessage(chatId, '⛔ اشتراک شما منقضی یا غیرفعال شده است.');
+  async function handleUserSub(chatId: number) {
+    const uuid = linkedUsers.get(chatId);
+    const user = uuid ? await prisma.user.findUnique({ where: { uuid } }) : null;
+    if (!user) return sendMessage(chatId, 'ابتدا /link و سپس شناسهٔ خصوصی اشتراک خود را در همین چت بفرستید.');
+    if (user.status !== 'ACTIVE' || !hasRemainingAccess(user)) {
+      return sendMessage(chatId, '⛔ اشتراک شما منقضی یا غیرفعال شده است.');
     }
 
-    const subUrl = `http://${domainOrIp}:${PANEL_PORT}/api/sub/${user.uuid}`;
-    const infoWebUrl = `http://${domainOrIp}:${PANEL_PORT}/subinfo/${user.uuid}`;
+    const subUrl = `${baseUrl()}/api/sub/${user.uuid}`;
+    const infoWebUrl = `${baseUrl()}/subinfo/${user.uuid}`;
 
-    bot.sendMessage(chatId, `🔑 *لینک سابسکریپشن اختصاصی شما:*
+    sendMessage(chatId, `🔑 *لینک سابسکریپشن اختصاصی شما:*
 
 \`${subUrl}\`
 
@@ -898,9 +917,9 @@ ${infoWebUrl}`, { parse_mode: 'Markdown' });
   }
 
   function handleSupport(chatId: number) {
-    bot.sendMessage(chatId, `❓ *راهنمای استفاده از ربات:*
+    sendMessage(chatId, `❓ *راهنمای استفاده از ربات:*
 
-۱. آیدی تلگرام شما باید با نام کاربری ثبت‌شده در پنل یکسان باشد.
+۱. با دستور /link و شناسهٔ خصوصی اشتراک، حسابتان را به این چت وصل کنید.
 ۲. با کلیک بر روی دکمه «📊 وضعیت حساب من» ترافیک مصرفی را ببینید.
 ۳. با کلیک بر روی «🔑 دریافت اشتراک من» لینک اتصال را دریافت کنید.`, { parse_mode: 'Markdown' });
   }
@@ -924,11 +943,11 @@ ${infoWebUrl}`, { parse_mode: 'Markdown' });
 🌐 کل اینباندها و کانفیگ‌ها: *${inbounds.length}*
 📉 مجموع مصرف ترافیک: *${(Number(totalBytes) / (1024 * 1024 * 1024)).toFixed(2)} GB*`;
 
-    bot.sendMessage(chatId, statsText, { parse_mode: 'Markdown' });
+    sendMessage(chatId, statsText, { parse_mode: 'Markdown' });
   }
 
   async function handleAutoFailoverTrigger(chatId: number) {
-    bot.sendMessage(chatId, '⏳ *در حال پایش و تست برقراری اتصال TLS دامنه‌ها...*\nلطفاً چند ثانیه شکیبا باشید...', { parse_mode: 'Markdown' });
+    sendMessage(chatId, '⏳ *در حال پایش و تست برقراری اتصال TLS دامنه‌ها...*\nلطفاً چند ثانیه شکیبا باشید...', { parse_mode: 'Markdown' });
     try {
       const result = await autoFailoverService.checkAndFailoverInbounds(prisma, reloadXrayCallback || (async () => {}));
       let msg = `✅ *گزارش سوئیچ هوشمند و پایش SNI (Auto-Failover):*\n\n` +
@@ -943,9 +962,9 @@ ${infoWebUrl}`, { parse_mode: 'Markdown' });
           msg += `• *${ev.remark}:* ${ev.oldSni} ➡️ *${ev.newSni}* (${ev.latencyMs}ms)\n`;
         }
       }
-      bot.sendMessage(chatId, msg, { parse_mode: 'Markdown' });
+      sendMessage(chatId, msg, { parse_mode: 'Markdown' });
     } catch (err) {
-      bot.sendMessage(chatId, '❌ خطا در اجرای سوئیچ هوشمند SNI.', { parse_mode: 'Markdown' });
+      sendMessage(chatId, '❌ خطا در اجرای سوئیچ هوشمند SNI.', { parse_mode: 'Markdown' });
     }
   }
 
@@ -977,21 +996,22 @@ _با فعال‌سازی این سرویس، ترافیک سرور شما از 
         ]
       };
 
-      bot.sendMessage(chatId, text, { parse_mode: 'Markdown', reply_markup: keyboard });
+      sendMessage(chatId, text, { parse_mode: 'Markdown', reply_markup: keyboard });
     } catch (err) {
-      bot.sendMessage(chatId, '❌ خطا در دریافت وضعیت Cloudflare WARP.');
+      sendMessage(chatId, '❌ خطا در دریافت وضعیت Cloudflare WARP.');
     }
   }
 
   async function handleBackupNow(chatId: number) {
-    bot.sendMessage(chatId, '⏳ *در حال ساخت فایل بکاپ دیتابیس...*\nلطفاً چند ثانیه شکیبا باشید...', { parse_mode: 'Markdown' });
+    sendMessage(chatId, '⏳ *در حال ساخت فایل بکاپ دیتابیس...*\nلطفاً چند ثانیه شکیبا باشید...', { parse_mode: 'Markdown' });
     try {
       const backup = await BackupService.sendBackupToTelegram(prisma);
-      bot.sendMessage(chatId, `✅ *بکاپ‌گیری دیتابیس با موفقیت انجام شد!*\nفایل \`${backup.fileName}\` در پیوی ارسال گردید.\n\n💡 *نکته:* جهت ریستور (Restore) در سرور جدید، کافیست همین فایل دیتابیس را برای ربات بفرستید!`, { parse_mode: 'Markdown' });
+      sendMessage(chatId, `✅ *بکاپ‌گیری دیتابیس با موفقیت انجام شد!*\nفایل \`${backup.fileName}\` در پیوی ارسال گردید.\n\n💡 *نکته:* جهت ریستور (Restore) در سرور جدید، کافیست همین فایل دیتابیس را برای ربات بفرستید!`, { parse_mode: 'Markdown' });
     } catch (err: any) {
-      bot.sendMessage(chatId, `❌ *خطا در ساخت فایل بکاپ:* ${err.message}`, { parse_mode: 'Markdown' });
+      sendMessage(chatId, `❌ *خطا در ساخت فایل بکاپ:* ${err.message}`, { parse_mode: 'Markdown' });
     }
   }
 
+  void bot.startPolling().catch(() => console.error('[Telegram Bot] Polling stopped. Check bot credentials and connectivity.'));
   return bot;
 }

@@ -133,7 +133,7 @@
             <Users class="w-5 h-5" />
           </div>
           <div>
-            <span class="text-gray-400 block text-[11px]">{{ t('maxDevices') }} (IP Limit)</span>
+            <span class="text-gray-400 block text-[11px]">{{ t('maxDevices') }}</span>
             <span class="text-indigo-300 font-bold text-xs">{{ maxDevicesText }}</span>
           </div>
         </div>
@@ -141,7 +141,7 @@
 
       <!-- ISP Selector Bar -->
       <div class="glass-panel p-4 rounded-3xl border border-white/[0.08] space-y-3">
-        <label class="block text-xs font-semibold text-gray-300">Auto-configure bypass preset for your ISP:</label>
+        <label class="block text-xs font-semibold text-gray-300">{{ currentLang === 'fa' ? 'برچسب کانفیگ' : 'Profile label' }}</label>
         <div class="flex flex-wrap gap-2">
           <button v-for="isp in ispOptions" :key="isp.id" @click="selectedIsp = isp.id; loadConfigs()"
             :class="['px-3.5 py-1.5 rounded-xl text-xs font-medium transition-all', selectedIsp === isp.id ? 'bg-gradient-to-r from-amber-400 to-amber-500 text-gray-950 font-bold shadow-sm' : 'bg-white/[0.03] text-gray-300 hover:bg-white/[0.06] border border-white/[0.05]']"
@@ -183,8 +183,8 @@
         <div v-if="activeTab === 'vless'" class="space-y-3">
           <div v-for="(link, i) in vlessLinks" :key="i" class="bg-black/30 rounded-2xl p-3.5 border border-white/[0.06] space-y-2">
             <div class="flex items-center justify-between">
-              <span class="text-xs text-amber-300 font-bold">VLESS Link Gateway {{ i + 1 }}</span>
-              <button @click="copy(link, 'VLESS link copied')" class="px-3 py-1 rounded-xl bg-amber-400/10 text-amber-300 hover:bg-amber-400/20 border border-amber-400/20 text-xs font-bold">{{ t('copy') }} Link</button>
+              <span class="text-xs text-amber-300 font-bold">{{ link.split(':')[0].toUpperCase() }} · {{ i + 1 }}</span>
+              <button @click="copy(link, 'Config link copied')" class="px-3 py-1 rounded-xl bg-amber-400/10 text-amber-300 hover:bg-amber-400/20 border border-amber-400/20 text-xs font-bold">{{ t('copy') }} Link</button>
             </div>
             <pre dir="ltr" class="text-[11px] font-mono text-gray-200 break-all whitespace-pre-wrap text-left p-2.5 bg-black/50 rounded-xl border border-white/[0.04] leading-relaxed">{{ link }}</pre>
           </div>
@@ -313,7 +313,7 @@ const subUrl = ref('');
 
 const configTabs = computed(() => [
   { id: 'sub', label: currentLang.value === 'fa' ? 'سابسکریپشن & QR' : 'Subscription & QR' },
-  { id: 'vless', label: currentLang.value === 'fa' ? 'لینک‌های VLESS' : 'VLESS Links' },
+  { id: 'vless', label: currentLang.value === 'fa' ? 'لینک‌های مستقیم' : 'Direct links' },
   { id: 'clash', label: 'Clash Meta' },
   { id: 'singbox', label: 'Sing-Box' },
 ]);
@@ -366,10 +366,10 @@ const createdAtText = computed(() => {
 });
 
 const maxDevicesText = computed(() => {
-  if (!userData.value || !userData.value.maxDevices) return currentLang.value === 'fa' ? '۲ کاربره همزمان (پیش‌فرض)' : '2 Devices (Default)';
+  if (!userData.value || !userData.value.maxDevices) return currentLang.value === 'fa' ? '۲ دستگاه (پیش‌فرض)' : '2 Devices (Default)';
   return currentLang.value === 'fa'
-    ? `${userData.value.maxDevices} دستگاه همزمان (محدودیت IP)`
-    : `${userData.value.maxDevices} Devices (IP Limit)`;
+    ? `${userData.value.maxDevices} دستگاه`
+    : `${userData.value.maxDevices} Devices`;
 });
 
 async function loadUserData() {

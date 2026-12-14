@@ -48,8 +48,8 @@ export interface NetworkSnapshot {
 
 const PATH_META: Record<PathType, { label: string; label_fa: string; emoji: string }> = {
   DIRECT_TLS: {
-    label: 'Direct TLS / VLESS Reality',
-    label_fa: 'مستقیم TLS / ریلیتی',
+    label: 'TLS handshake',
+    label_fa: 'دست‌دهی TLS',
     emoji: '🛡️'
   },
   CDN_ARVAN: {
@@ -58,13 +58,13 @@ const PATH_META: Record<PathType, { label: string; label_fa: string; emoji: stri
     emoji: '☁️'
   },
   DNS_RESOLUTION: {
-    label: 'DNS Tunnel Viability (Port 53)',
-    label_fa: 'امکان تونل DNS (پورت ۵۳)',
+    label: 'DNS lookups',
+    label_fa: 'پرس‌وجوی DNS',
     emoji: '🌐'
   },
   ICMP_PING: {
-    label: 'ICMP Ping Path (L3 Bypass)',
-    label_fa: 'مسیر پینگ ICMP (دور زدن لایه ۳)',
+    label: 'ICMP ping',
+    label_fa: 'پینگ ICMP',
     emoji: '📡'
   }
 };
@@ -242,7 +242,7 @@ class MultiPathEngine {
     let overallHealth: OverallHealth;
     if (healthyPaths.length === 4 && avgScore >= 80) overallHealth = 'EXCELLENT';
     else if (healthyPaths.length >= 3 && avgScore >= 55) overallHealth = 'GOOD';
-    else if (healthyPaths.length === 2) overallHealth = 'DEGRADED';
+    else if (healthyPaths.length >= 2) overallHealth = 'DEGRADED';
     else if (healthyPaths.length === 1) overallHealth = 'CRITICAL';
     else overallHealth = 'PANIC';
 
@@ -267,33 +267,12 @@ class MultiPathEngine {
     paths: Record<PathType, PathHealthResult>
   ): { recommendation: string; recommendation_fa: string } {
     const latencyStr = bestPath ? `${paths[bestPath].latencyMs}ms` : 'N/A';
-    switch (health) {
-      case 'EXCELLENT':
-        return {
-          recommendation: `✅ All 4 paths healthy. Optimal route: ${bestPath?.replace(/_/g, ' ')} (${latencyStr})`,
-          recommendation_fa: `✅ هر ۴ مسیر سالم هستند. بهترین مسیر: ${latencyStr} لتنسی`
-        };
-      case 'GOOD':
-        return {
-          recommendation: `🟢 Network stable. Minor path degradation. Using optimal route (${latencyStr}).`,
-          recommendation_fa: `🟢 شبکه پایدار است. تخریب جزئی مسیرها. مسیر بهینه (${latencyStr}) فعال.`
-        };
-      case 'DEGRADED':
-        return {
-          recommendation: `⚠️ DPI/Filtering interference on ${4 - Object.values(paths).filter(p => p.healthy).length} paths. Auto-fallback active.`,
-          recommendation_fa: `⚠️ اختلال DPI روی برخی مسیرها. فال‌بک خودکار فعال است.`
-        };
-      case 'CRITICAL':
-        return {
-          recommendation: `🚨 Critical: 3 paths blocked! Only ${bestPath?.replace(/_/g, ' ')} (${latencyStr}) reachable. Emergency protocols active.`,
-          recommendation_fa: `🚨 بحرانی: ۳ مسیر مسدود! فقط مسیر ${latencyStr}ای پاسخگو است. پروتکل اضطراری فعال.`
-        };
-      case 'PANIC':
-        return {
-          recommendation: `🔴 PANIC MODE — Complete international internet blackout detected. All tunnels unavailable. Check your ISP.`,
-          recommendation_fa: `🔴 حالت اضطراری — قطعی کامل اینترنت بین‌الملل تشخیص داده شد. تمام تونل‌ها غیرقابل دسترس هستند.`
-        };
-    }
+    const count = Object.values(paths).filter(p => p.healthy).length;
+    return {
+      recommendation: `${count}/4 server checks passed.` + (bestPath ? ` Highest score: ${bestPath} (${latencyStr}).` : ''),
+      recommendation_fa: `${count} آزمون از ۴ آزمون اتصال سرور موفق بود.` +
+        (bestPath ? ` بالاترین امتیاز: ${paths[bestPath].label_fa} (${latencyStr}).` : '')
+    };
   }
 
   getSnapshot(): NetworkSnapshot { return this.snapshot; }

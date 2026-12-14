@@ -835,7 +835,13 @@ async function registerWarp() {
 async function downloadBackup() {
   backupDownloading.value = true;
   try {
-    window.location.href = '/api/backup/download';
+    const response = await axios.get('/api/backup/download', { responseType: 'blob' });
+    const url = URL.createObjectURL(response.data);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = /filename="([^"]+)"/.exec(response.headers['content-disposition'] || '')?.[1] || 'nyx-backup.db';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
     props.toast?.(currentLang.value === 'fa' ? 'دانلود فایل بکاپ دیتابیس شروع شد.' : 'Database backup download started.', 'success');
   } catch (err: any) {
     props.toast?.('Failed to download backup', 'error');

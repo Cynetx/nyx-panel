@@ -22,8 +22,9 @@ Write-Host "----------------------------------------------------" -ForegroundCol
 $adminUser = Read-Host "Admin Username [default: admin]"
 if ([string]::IsNullOrWhiteSpace($adminUser)) { $adminUser = "admin" }
 
-$adminPass = Read-Host "Admin Password [default: nyx2026!]"
-if ([string]::IsNullOrWhiteSpace($adminPass)) { $adminPass = "nyx2026!" }
+$secret = Read-Host "Admin Password (required)" -AsSecureString
+$adminPass = [System.Net.NetworkCredential]::new("", $secret).Password
+if ([string]::IsNullOrWhiteSpace($adminPass) -or $adminPass.Contains("'") -or $adminPass -eq "nyx2026!") { throw "A unique password is required." }
 
 $panelPort = Read-Host "Web Panel Port [default: 3000]"
 if ([string]::IsNullOrWhiteSpace($panelPort)) { $panelPort = "3000" }
@@ -40,9 +41,9 @@ if (-not (Test-Path $installDir)) {
 if (-not (Test-Path "$installDir\backend")) {
     Write-Host "Downloading latest Nyx Panel release from GitHub..." -ForegroundColor Yellow
     $zipPath = "$env:TEMP\nyx_main.zip"
-    Invoke-WebRequest -Uri "https://github.com/thecynetx/nyx/archive/refs/heads/main.zip" -OutFile $zipPath
+    Invoke-WebRequest -Uri "https://github.com/Cynetx/nyx-panel/archive/refs/heads/main.zip" -OutFile $zipPath
     Expand-Archive -Path $zipPath -DestinationPath "$env:TEMP\nyx_extract" -Force
-    Copy-Item -Path "$env:TEMP\nyx_extract\Nyx-main\*" -Destination $installDir -Recurse -Force
+    Copy-Item -Path "$env:TEMP\nyx_extract\nyx-panel-main\*" -Destination $installDir -Recurse -Force
     Remove-Item -Path $zipPath -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "$env:TEMP\nyx_extract" -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -52,7 +53,7 @@ Set-Location $installDir
 # Check if Node.js is installed
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
     Write-Host "Installing Node.js LTS for Windows..." -ForegroundColor Yellow
-    $nodeUrl = "https://nodejs.org/dist/v18.19.1/node-v18.19.1-x64.msi"
+    $nodeUrl = "https://nodejs.org/dist/v22.14.0/node-v22.14.0-x64.msi"
     $nodeMsi = "$env:TEMP\node_installer.msi"
     Invoke-WebRequest -Uri $nodeUrl -OutFile $nodeMsi
     Start-Process msiexec.exe -ArgumentList "/i `"$nodeMsi`" /qn" -Wait
@@ -66,7 +67,7 @@ $envContent = @"
 PORT=$panelPort
 SERVER_IP=127.0.0.1
 ADMIN_USER=$adminUser
-ADMIN_PASS=$adminPass
+ADMIN_PASS='$adminPass'
 DATABASE_URL=file:./dev.db
 "@
 
@@ -89,12 +90,15 @@ if (-not (Test-Path "$xrayBinDir\xray.exe")) {
 }
 
 Write-Host "Installing backend packages..." -ForegroundColor Yellow
-cmd.exe /c "npm install --loglevel=error && npx prisma db push --skip-generate && npx prisma generate && npm run build"
+cmd.exe /c "npm ci --include=dev --loglevel=error && npx prisma db push --skip-generate && npx prisma generate && npm run build"
+
+if ($LASTEXITCODE -ne 0) { throw "Backend build failed." }
 
 Set-Location "$installDir\frontend"
 Write-Host "Installing frontend packages and building assets..." -ForegroundColor Yellow
-cmd.exe /c "npm install --loglevel=error && npm run build"
+cmd.exe /c "npm ci --include=dev --loglevel=error && npm run build"
 
+if ($LASTEXITCODE -ne 0) { throw "Frontend build failed." }
 Set-Location $installDir
 
 # Create Windows Service / Scheduled Task for Nyx Startup
@@ -115,6 +119,5 @@ Write-Host "Nyx Panel Successfully Installed on Windows Server!" -ForegroundColo
 Write-Host "====================================================" -ForegroundColor Green
 Write-Host "Web Panel URL:  http://localhost:$panelPort" -ForegroundColor Cyan
 Write-Host "Admin Username: $adminUser" -ForegroundColor White
-Write-Host "Admin Password: $adminPass" -ForegroundColor White
 Write-Host "Service Name:   $taskName (Auto-starts on Windows Boot)" -ForegroundColor Yellow
 Write-Host "====================================================" -ForegroundColor Green

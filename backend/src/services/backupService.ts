@@ -4,22 +4,6 @@ import crypto from 'crypto';
 import { PrismaClient } from '@prisma/client';
 import { sendAdminDocument, sendAdminNotification } from './telegramBot';
 
-/**
- * Resolves the actual SQLite database file path from DATABASE_URL env.
- * Handles both relative paths (local/VPS) and absolute paths (Railway/Render with DATA_DIR).
- */
-function getDbFilePath(): string {
-  const dbUrl = process.env.DATABASE_URL || '';
-  if (dbUrl.startsWith('file:')) {
-    const filePart = dbUrl.replace(/^file:/, '');
-    if (path.isAbsolute(filePart)) return filePart;
-    // Relative: resolve relative to CWD (backend dir on VPS)
-    return path.resolve(process.cwd(), filePart);
-  }
-  // Fallback: conventional Prisma default location
-  return path.join(process.cwd(), 'prisma', 'dev.db');
-}
-
 export interface BackupResult {
   filePath: string;
   fileName: string;
@@ -37,23 +21,17 @@ export class BackupService {
    * Generates a safe point-in-time backup copy of the SQLite database
    */
   static async createBackup(prisma: PrismaClient): Promise<BackupResult> {
-    const dbPath = getDbFilePath();
-    const backupDir = path.join(process.cwd(), 'backups');
-
-    if (!fs.existsSync(backupDir)) {
-      fs.mkdirSync(backupDir, { recursive: true });
-    }
-
-    if (!fs.existsSync(dbPath)) {
-      throw new Error(`Database file not found at path: ${dbPath}`);
-    }
-
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-    const fileName = `nyx-backup-${timestamp}.db`;
+    const backupDir = path.join(process.env.DATA_DIR || process.cwd(), 'backups');
+    fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    const fileName = `nyx-backup-${crypto.randomUUID()}.db`;
     const destPath = path.join(backupDir, fileName);
-
-    // Perform safe atomic file copy
-    fs.copyFileSync(dbPath, destPath);
+    fs.closeSync(fs.openSync(destPath, 'wx', 0o600));
+    try {
+      await prisma.$executeRaw`VACUUM INTO ${destPath}`;
+    } catch (err) {
+      fs.unlinkSync(destPath);
+      throw err;
+    }
 
     const stats = fs.statSync(destPath);
     const fileBuffer = fs.readFileSync(destPath);
@@ -82,53 +60,36 @@ export class BackupService {
     sourceFilePath: string,
     reloadXrayCore: () => Promise<void>
   ): Promise<{ userCount: number; inboundCount: number }> {
-    const dbPath = getDbFilePath();
-
-    if (!fs.existsSync(sourceFilePath)) {
-      throw new Error(`Source backup file does not exist: ${sourceFilePath}`);
-    }
-
-    // Create a rollback safety copy of current db before overwriting
-    const rollbackPath = path.join(process.cwd(), 'prisma/dev.db.rollback');
-    if (fs.existsSync(dbPath)) {
-      fs.copyFileSync(dbPath, rollbackPath);
-    }
-
+    if (!fs.statSync(sourceFilePath).isFile()) throw new Error('Backup file is unavailable.');
+    const source = new PrismaClient({ datasources: { db: { url: 'file:' + path.resolve(sourceFilePath) } } });
     try {
-      // Disconnect Prisma client momentarily to release SQLite file lock
-      await prisma.$disconnect();
-
-      // Overwrite dev.db with backup file
-      fs.copyFileSync(sourceFilePath, dbPath);
-
-      // Reconnect Prisma
-      await prisma.$connect();
-
-      const userCount = await prisma.user.count();
-      const inboundCount = await prisma.inbound.count();
-
-      console.log(`[Backup Service] ✅ Database restored successfully! (Users: ${userCount}, Inbounds: ${inboundCount})`);
-
-      // Reload Xray core to apply restored users and inbounds
-      await reloadXrayCore();
-
-      // Clean up rollback copy
-      if (fs.existsSync(rollbackPath)) {
-        fs.unlinkSync(rollbackPath);
+      // Read all tables before changing the live database. A malformed or incompatible backup
+      // fails here. Keep live connections on their original database inode throughout restore.
+      const [users, inbounds, nodes, certs, settings] = await source.$transaction([
+        source.user.findMany(), source.inbound.findMany(), source.node.findMany(),
+        source.certificate.findMany(), source.systemSetting.findMany()
+      ]);
+      await this.createBackup(prisma);
+      await prisma.$transaction(async tx => {
+        await tx.user.deleteMany();
+        await tx.inbound.deleteMany();
+        await tx.node.deleteMany();
+        await tx.certificate.deleteMany();
+        await tx.systemSetting.deleteMany();
+        for (const data of users) await tx.user.create({ data });
+        for (const data of inbounds) await tx.inbound.create({ data });
+        for (const data of nodes) await tx.node.create({ data });
+        for (const data of certs) await tx.certificate.create({ data });
+        for (const data of settings) await tx.systemSetting.create({ data });
+      }, { timeout: 120000 });
+      try {
+        await reloadXrayCore();
+      } catch {
+        throw new Error('Database restored, but Xray could not apply it. The pre-restore backup is in backups/.');
       }
-
-      return { userCount, inboundCount };
-    } catch (err: any) {
-      console.error('[Backup Service] ❌ Restore failed! Rolling back to original database...', err);
-
-      // Rollback to original db if restore failed
-      if (fs.existsSync(rollbackPath)) {
-        fs.copyFileSync(rollbackPath, dbPath);
-        await prisma.$connect();
-        fs.unlinkSync(rollbackPath);
-      }
-
-      throw new Error(`Database restore failed: ${err.message}`);
+      return { userCount: users.length, inboundCount: inbounds.length };
+    } finally {
+      await source.$disconnect();
     }
   }
 
@@ -136,6 +97,7 @@ export class BackupService {
    * Performs backup and sends document directly to Telegram Admin Chat
    */
   static async sendBackupToTelegram(prisma: PrismaClient): Promise<BackupResult> {
+    if (!process.env.ADMIN_CHAT_ID) throw new Error('BOT_NOT_CONFIGURED');
     const backup = await this.createBackup(prisma);
     const caption = `📦 <b>[Nyx Database Backup / بکاپ اتوماتیک دیتابیس]</b>\n\n` +
       `👤 <b>Total Users:</b> ${backup.userCount}\n` +

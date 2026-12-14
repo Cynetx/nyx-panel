@@ -148,7 +148,7 @@
           </div>
 
           <div>
-            <label class="block text-gray-400 mb-1">{{ t('maxDevices') }} (IP Limit)</label>
+            <label class="block text-gray-400 mb-1">{{ t('maxDevices') }}</label>
             <select v-model="newUser.maxDevices" class="w-full bg-[#06070a] border border-white/10 rounded-xl px-4 py-2 text-sm text-white outline-none">
               <option :value="1">1 Device (Single)</option>
               <option :value="2">2 Devices (Default)</option>
@@ -265,7 +265,7 @@
 
         <!-- ISP Selector -->
         <div class="flex flex-wrap items-center gap-2 p-3 bg-white/5 rounded-2xl border border-white/5">
-          <span class="text-xs text-gray-400">Target ISP:</span>
+          <span class="text-xs text-gray-400">{{ currentLang === 'fa' ? 'برچسب کانفیگ' : 'Profile label' }}</span>
           <button v-for="isp in ispOptions" :key="isp.id" @click="selectedConfigIsp = isp.id; loadConfigs()" :class="['px-3 py-1.5 rounded-xl text-xs font-medium transition-all', selectedConfigIsp === isp.id ? isp.activeClass : 'bg-white/5 text-gray-400 hover:text-white']">
             {{ isp.label }}
           </button>
@@ -273,7 +273,7 @@
 
         <div v-if="configLoading" class="flex items-center justify-center py-8">
           <div class="w-6 h-6 border-2 border-cyberYellow border-t-transparent rounded-full animate-spin"></div>
-          <span class="mr-3 text-gray-400 text-sm">Generating VLESS links…</span>
+          <span class="mr-3 text-gray-400 text-sm">Generating links…</span>
         </div>
 
         <div v-if="userConfigs && !configLoading" class="space-y-4">
@@ -288,15 +288,15 @@
           <div v-if="activeConfigTab === 'vless'" class="space-y-3">
             <div v-for="(link, i) in userConfigs.vlessLinks" :key="i" class="bg-black/50 rounded-2xl p-3.5 border border-cyberYellow/20">
               <div class="flex items-center justify-between mb-2">
-                <span class="text-xs text-cyberYellow font-extrabold">VLESS REALITY Link (Gateway {{ i + 1 }})</span>
-                <button @click="copy(link)" class="px-3 py-1 rounded-lg bg-cyberYellow/20 text-cyberYellow border border-cyberYellow/30 hover:bg-cyberYellow/30 text-xs font-bold transition-all">{{ t('copy') }} VLESS</button>
+                <span class="text-xs text-cyberYellow font-extrabold">{{ link.split(':')[0].toUpperCase() }} · {{ i + 1 }}</span>
+                <button @click="copy(link)" class="px-3 py-1 rounded-lg bg-cyberYellow/20 text-cyberYellow border border-cyberYellow/30 hover:bg-cyberYellow/30 text-xs font-bold transition-all">{{ t('copy') }}</button>
               </div>
               <pre dir="ltr" class="text-[11px] font-mono text-gray-200 break-all whitespace-pre-wrap text-left p-3 bg-black/70 rounded-xl border border-white/10 leading-relaxed">{{ link }}</pre>
             </div>
             <div class="p-3.5 bg-white/5 rounded-2xl border border-white/5 space-y-2">
               <div class="flex items-center justify-between">
                 <span class="text-xs text-cyberGreen font-extrabold">Base64 Encoded Subscription</span>
-                <button @click="copy(userConfigs.base64Sub)" class="px-3 py-1 rounded-lg bg-cyberGreen/20 text-cyberGreen border border-cyberGreen/30 hover:bg-cyberGreen/30 text-xs font-bold transition-all">{{ t('copy') }} Sub</button>
+                <button @click="copy(userConfigs.subUrl)" class="px-3 py-1 rounded-lg bg-cyberGreen/20 text-cyberGreen border border-cyberGreen/30 hover:bg-cyberGreen/30 text-xs font-bold transition-all">{{ t('copy') }} Sub</button>
               </div>
               <input readonly :value="userConfigs.subUrl" dir="ltr" class="w-full bg-black/60 border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-left text-cyberYellow outline-none" />
             </div>
@@ -323,7 +323,7 @@
           <!-- QR Code -->
           <div v-if="activeConfigTab === 'qr'" class="flex flex-col items-center gap-4 py-2">
             <div v-for="(link, i) in userConfigs.vlessLinks" :key="i" class="flex flex-col items-center gap-2">
-              <p class="text-xs text-gray-300 font-bold">Scan QR Code for VLESS Link Gateway {{ i + 1 }}</p>
+              <p class="text-xs text-gray-300 font-bold">QR · {{ i + 1 }}</p>
               <div class="bg-white p-4 rounded-2xl shadow-2xl">
                 <QrcodeVue :value="link" :size="180" />
               </div>
@@ -352,8 +352,8 @@
           <div class="space-y-2 pt-2">
             <label class="block text-gray-400">Direct Subscription URL:</label>
             <div class="flex items-center gap-2">
-              <input readonly :value="getSubUrl(selectedUserForSub.uuid, selectedIsp)" dir="ltr" class="flex-1 bg-black/60 border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-left text-cyberYellow outline-none" />
-              <button @click="copyToClipboard(getSubUrl(selectedUserForSub.uuid, selectedIsp))" class="px-4 py-2 rounded-xl bg-cyberYellow text-black font-bold text-xs flex items-center gap-1">
+              <input readonly :value="getSubUrl(selectedUserForSub.subUrl, selectedIsp)" dir="ltr" class="flex-1 bg-black/60 border border-white/10 rounded-xl px-3 py-2 text-xs font-mono text-left text-cyberYellow outline-none" />
+              <button @click="copyToClipboard(getSubUrl(selectedUserForSub.subUrl, selectedIsp))" class="px-4 py-2 rounded-xl bg-cyberYellow text-black font-bold text-xs flex items-center gap-1">
                 <Copy class="w-3.5 h-3.5" />
                 {{ t('copy') }}
               </button>
@@ -362,7 +362,7 @@
         </div>
 
         <div class="flex flex-col items-center justify-center p-4 bg-white rounded-2xl shadow-2xl">
-          <QrcodeVue :value="getSubUrl(selectedUserForSub.uuid, selectedIsp)" :size="180" />
+          <QrcodeVue :value="getSubUrl(selectedUserForSub.subUrl, selectedIsp)" :size="180" />
           <p class="text-xs text-gray-800 font-bold mt-2">Scan via Sing-Box, V2rayN, MahsaNG or Shadowrocket</p>
         </div>
       </div>
@@ -399,13 +399,13 @@ const filteredUsers = computed(() => {
 
 // VPN Config Modal state
 const selectedUserForConfig = ref<any>(null);
-const userConfigs = ref<any>(null);
+const userConfigs = ref<{ vlessLinks: string[]; subUrl: string; clashYaml: string; singboxJson: object } | null>(null);
 const configLoading = ref(false);
 const selectedConfigIsp = ref('DEFAULT');
 const activeConfigTab = ref('vless');
 
 const configTabs = computed(() => [
-  { id: 'vless', label: currentLang.value === 'fa' ? '🔗 لینک مستقیم VLESS' : '🔗 Direct VLESS Links' },
+  { id: 'vless', label: currentLang.value === 'fa' ? '🔗 لینک‌های مستقیم' : '🔗 Direct links' },
   { id: 'clash', label: '⚡ Clash Meta' },
   { id: 'singbox', label: '📦 Sing-Box' },
   { id: 'qr', label: currentLang.value === 'fa' ? '📱 بارکد QR' : '📱 QR Code' },
@@ -536,18 +536,16 @@ function copy(text: string) {
 
 function openSubModal(user: any) { selectedUserForSub.value = user; }
 
-function getSubUrl(uuid: string, isp: string) {
-  const host = window.location.host;
-  return `${window.location.protocol}//${host}/api/sub/${uuid}?isp=${isp}`;
+function getSubUrl(base: string, isp: string) {
+  const url = new URL(base);
+  url.searchParams.set('isp', isp);
+  return url.href;
 }
 
-function copyUserInfoLink(user: any) {
-  const proto = window.location.protocol;
-  const host = window.location.host;
-  const link = `${proto}//${host}/subinfo/${user.uuid}`;
-  copyToClipboard(link);
-  window.open(link, '_blank');
-  props.toast?.(currentLang.value === 'fa' ? 'صفحه وب اختصاصی کاربر باز شد و لینک کپی گردید.' : 'User web portal opened & link copied.', 'success');
+function copyUserInfoLink(user: { userInfoUrl: string }) {
+  copyToClipboard(user.userInfoUrl);
+  window.open(user.userInfoUrl, '_blank', 'noopener');
+  props.toast?.(currentLang.value === 'fa' ? 'صفحهٔ کاربر باز شد و لینک کپی شد.' : 'User portal opened and link copied.', 'success');
 }
 
 onMounted(() => {

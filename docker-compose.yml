@@ -12,14 +12,14 @@ services:
       - "3000:3000"
       - "443:443"
       - "8443:8443"
-      - "10085:10085"
     volumes:
       - nyx_data:/data
     environment:
       - NODE_ENV=production
+      - PAAS_MODE=false
       - PORT=3000
       - ADMIN_USER=admin
-      - ADMIN_PASS=nyx2026!
+      - ADMIN_PASS=${ADMIN_PASS:?Set a unique ADMIN_PASS}
       - DATA_DIR=/data
       - DATABASE_URL=file:/data/nyx.db
 

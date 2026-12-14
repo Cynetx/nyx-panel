@@ -4,25 +4,26 @@
 # ====================================================
 
 # --- Stage 1: Build Frontend SPA ---
-FROM node:20-alpine AS frontend-builder
+FROM node:22-alpine AS frontend-builder
 WORKDIR /app/frontend
 COPY frontend/package*.json ./
-RUN npm install
+RUN npm ci
 COPY frontend/ ./
 RUN npm run build
 
 # --- Stage 2: Build Backend API ---
-FROM node:20-alpine AS backend-builder
+FROM node:22-bookworm-slim AS backend-builder
+RUN apt-get update && apt-get install -y --no-install-recommends openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app/backend
 COPY backend/package*.json ./
 COPY backend/prisma ./prisma/
-RUN npm install
+RUN npm ci
 RUN npx prisma generate
 COPY backend/ ./
 RUN npm run build
 
 # --- Stage 3: Production Runtime ---
-FROM node:20-slim AS runner
+FROM node:22-bookworm-slim AS runner
 
 # Install essential tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -30,7 +31,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     ca-certificates \
     procps \
-    iptables \
+    openssl \
     tzdata \
     && rm -rf /var/lib/apt/lists/*
 
@@ -46,12 +47,8 @@ COPY --from=backend-builder /app/backend/node_modules ./node_modules
 COPY --from=backend-builder /app/backend/dist ./dist
 COPY --from=backend-builder /app/backend/prisma ./prisma
 
-# Pre-download official Xray-core Linux x86_64 binary
-RUN mkdir -p /app/backend/bin && \
-    curl -sL https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o /tmp/xray.zip && \
-    unzip -q /tmp/xray.zip -d /app/backend/bin/ && \
-    chmod +x /app/backend/bin/xray && \
-    rm -f /tmp/xray.zip
+# Download the release for the runtime architecture and verify the official SHA-256 digest.
+RUN node -e "require('./dist/xray/downloader').ensureXrayBinary().catch(err => { console.error(err.message); process.exit(1) })"
 
 # Create persistent data directory
 RUN mkdir -p /data

@@ -20,24 +20,15 @@ export interface WarpAccountConfig {
 
 
 function generateWgKeypair(): { privateKey: string; publicKey: string } {
-  try {
     const { privateKey, publicKey } = crypto.generateKeyPairSync('x25519');
-    const privDer = privateKey.export({ type: 'pkcs8', format: 'der' });
-    const pubDer = publicKey.export({ type: 'spki', format: 'der' });
-    const privRaw = privDer.subarray(privDer.length - 32);
-    const pubRaw = pubDer.subarray(pubDer.length - 32);
-    return {
-      privateKey: privRaw.toString('base64'),
-      publicKey: pubRaw.toString('base64')
-    };
-  } catch (e) {
-    const privRaw = crypto.randomBytes(32);
-    const pubRaw = crypto.randomBytes(32);
-    return {
-      privateKey: privRaw.toString('base64'),
-      publicKey: pubRaw.toString('base64')
-    };
-  }
+  const privDer = privateKey.export({ type: 'pkcs8', format: 'der' });
+  const pubDer = publicKey.export({ type: 'spki', format: 'der' });
+  const privRaw = privDer.subarray(privDer.length - 32);
+  const pubRaw = pubDer.subarray(pubDer.length - 32);
+  return {
+    privateKey: privRaw.toString('base64'),
+    publicKey: pubRaw.toString('base64')
+  };
 }
 
 export class WarpService {
@@ -95,10 +86,15 @@ export class WarpService {
       throw new Error(`ثبت‌نام اکانت WARP در کلودفلر ناموفق بود (احتمالاً به دلیل تحریم یا اختلال شبکه به کلودفلر). جزییات: ${lastError?.message || 'Timeout'}`);
     }
 
-    const v4 = (registeredData.interface?.addresses?.v4 || '172.16.0.2') + '/32';
-    const v6 = (registeredData.interface?.addresses?.v6 || '2606:4700:110:8f43:86d7:e76a:be77:8a1') + '/128';
-    const peerPub = registeredData.peers?.[0]?.public_key || 'bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=';
-    const endpoint = registeredData.peers?.[0]?.endpoint?.v4 || 'engage.cloudflareclient.com:2408';
+    const addresses = registeredData.interface?.addresses;
+    const peer = registeredData.peers?.[0];
+    if (!addresses?.v4 || !addresses.v6 || !peer?.public_key || !peer.endpoint?.v4) {
+      throw new Error('WARP registration returned incomplete interface or peer settings.');
+    }
+    const v4 = addresses.v4.split('/')[0] + '/32';
+    const v6 = addresses.v6.split('/')[0] + '/128';
+    const peerPub = peer.public_key;
+    const endpoint = peer.endpoint.v4;
 
     const warpConfig: WarpAccountConfig = {
       privateKey: keys.privateKey,
